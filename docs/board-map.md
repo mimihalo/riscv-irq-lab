@@ -1,0 +1,232 @@
+# Target Board Reference
+
+Four boards cover the full spectrum from bare-metal RV32 to Linux-capable RV64 multi-core.
+
+---
+
+## Capability Matrix
+
+| | QEMU `virt` | Milk-V Mars | Orange Pi RV2 | ESP32-C3 |
+|--|-------------|-------------|----------------|----------|
+| **SoC** | virtual | StarFive JH7110 | SpacemiT K1 | Espressif ESP32-C3 |
+| **ISA** | RV64GC | RV64GC | RV64GCB_V | RV32IMC |
+| **Cores** | 1–8 (cfg) | 4× SiFive U74 | 8× X60 | 1× |
+| **Pipeline** | emulated | in-order, 5-stage | in-order | in-order |
+| **Interrupt ctrl** | PLIC + AIA | PLIC | PLIC | Interrupt Matrix |
+| **AIA support** | yes (emulated) | no | no | no |
+| **OS** | Linux | Linux | Linux | bare-metal / FreeRTOS |
+| **Clock** | N/A | 1.0–1.5 GHz | 1.6 GHz | 160 MHz |
+| **`rdcycle` width** | 64-bit | 64-bit | 64-bit | 32-bit (no `rdcycleh`) |
+| **Primary use** | CI / AIA baseline | PLIC latency, Klipper | cross-arch comparison | bare-metal IRQ study |
+
+---
+
+## QEMU `virt`
+
+**PLIC base**: `0x0C000000`
+**Max sources**: 127
+**Contexts**: `num_harts × 2` (M + S mode per hart)
+
+QEMU is the only target that supports both PLIC and AIA in the same machine type:
+
+```bash
+# Standard PLIC mode (default)
+qemu-system-riscv64 -M virt -smp 4 -kernel vmlinux \
+  -append "console=ttyS0 earlycon"
+
+# AIA/IMSIC mode — drop-in switch for aia-compat benchmarks
+qemu-system-riscv64 -M virt,aia=aplic-imsic -smp 4 -kernel vmlinux \
+  -append "console=ttyS0 earlycon"
+```
+
+Timing caveat: QEMU cycle counts are not wall-clock accurate. Use for **correctness validation and relative ordering only**; absolute latency numbers must come from real hardware.
+
+Runtime verification:
+
+```bash
+# Confirm PLIC is present
+grep -i plic /proc/iomem
+
+# Confirm AIA mode (interrupt-controller compatible string changes)
+cat /sys/firmware/devicetree/base/soc/interrupt-controller@c000000/compatible
+# PLIC: "sifive,plic-1.0.0"
+# AIA:  "riscv,imsics"
+```
+
+---
+
+## Milk-V Mars — StarFive JH7110
+
+**Role**: primary real-hardware benchmark target for all PLIC and latency work.
+
+**PLIC base**: `0x0C000000`
+**Contexts**: 5 harts × 2 modes = 10 contexts (Hart 0 = S7 monitor core, Harts 1–4 = U74)
+**Max sources**: 136
+**Priority bits**: 3 (max priority = 7)
+
+```
+S-mode context addresses (Linux harts 1–4):
+  Hart 1 S-mode → context 3  → threshold: 0x0C203000, claim: 0x0C203004
+  Hart 2 S-mode → context 5  → threshold: 0x0C205000, claim: 0x0C205004
+  Hart 3 S-mode → context 7  → threshold: 0x0C207000, claim: 0x0C207004
+  Hart 4 S-mode → context 9  → threshold: 0x0C209000, claim: 0x0C209004
+```
+
+Key IRQ sources:
+
+| Source ID | Peripheral | Notes |
+|-----------|-----------|-------|
+| 1 | UART0 | Serial console |
+| 2 | UART1 | |
+| 32 | Timer | CLINT-adjacent |
+| 65 | GPIO[0] | Loopback trigger for latency measurement |
+| 66 | GPIO[1] | |
+| 101 | USB (DWC3) | High-traffic noise source for klipper-optimizer |
+
+> Verify: `arch/riscv/boot/dts/starfive/jh7110.dtsi` in mainline kernel.
+> Milk-V Mars DTS: `arch/riscv/boot/dts/starfive/jh7110-milkv-mars.dts`
+
+**IRQ isolation recommendation** (klipper-optimizer):
+- Hart 1: Linux scheduler + USB + network (noise harts)
+- Hart 2: Linux scheduler + USB + network
+- Hart 3: stepper timer — isolated via `isolcpus=3 nohz_full=3 rcu_nocbs=3`
+- Hart 4: spare / side-channel attacker hart
+
+---
+
+## Orange Pi RV2 — SpacemiT K1
+
+**Role**: cross-microarchitecture comparison; 8-core scaling study.
+
+**SoC**: SpacemiT K1 (also found in Banana Pi BPI-F3)
+**PLIC base**: `0x10000000` — verify against DTS before use
+**Contexts**: 8 harts × 2 modes = 16 contexts
+**Max sources**: 64 (verify)
+**Core**: X60 — in-order RV64GCB_Zba_Zbb_Zbc_Zbs_V
+
+> **Verify all addresses** against `arch/riscv/boot/dts/spacemit/k1*.dtsi` before writing any MMIO. The K1 DTS is not yet in mainline as of kernel 6.8; use the vendor tree.
+
+```bash
+# Runtime detection
+grep -i plic /proc/iomem
+cat /sys/firmware/devicetree/base/soc/interrupt-controller*/compatible
+```
+
+**Why Orange Pi RV2 matters**: 8 cores on a single PLIC. The shared claim register contention
+(all 8 harts racing to read `claim` on a high-IRQ-rate workload) is measurable and
+demonstrates the scalability ceiling that AIA/IMSIC was designed to eliminate.
+
+**Comparison point with Milk-V Mars**:
+- Same interrupt architecture (PLIC), different core count (4 vs 8)
+- Both in-order pipelines — isolates the PLIC contention variable cleanly
+- Latency delta at 8-hart saturation vs. 4-hart saturation = AIA's value proposition in numbers
+
+---
+
+## ESP32-C3 — Bare-Metal RV32
+
+**Role**: bare-metal interrupt path study; no PLIC, no Linux, no OS abstraction.
+
+**Core**: single RISC-V RV32IMC @ up to 160 MHz
+**Interrupt controller**: ESP32 Interrupt Matrix (proprietary, not PLIC)
+**OS**: none / FreeRTOS / ESP-IDF
+
+### Why a non-PLIC board?
+
+Every other target runs Linux on a PLIC. The ESP32-C3 strips away both layers and shows
+the **raw RISC-V interrupt mechanism**: `mtvec`, `mcause`, `mip/mie` CSRs — the foundation
+that PLIC and AIA both build on top of.
+
+Key differences from PLIC-based boards:
+
+| Property | PLIC boards | ESP32-C3 |
+|----------|------------|---------|
+| Interrupt routing | PLIC arbitrates → delivers `eip` to hart | CPU-side interrupt matrix routes directly to hart |
+| Claim | read `claim` register (MMIO) | read `mcause` on trap entry |
+| Completion | write `complete` register (MMIO) | clear source in peripheral register |
+| Priority | PLIC priority register | CPU-side interrupt priority CSRs |
+| Context switch overhead | Linux trap entry (~60 cycles) | bare-metal: ~10–15 cycles (no context save) |
+
+### ESP32 Interrupt Matrix
+
+```
+  Peripheral IRQs (30+)
+        │
+        ▼
+  ┌─────────────────┐
+  │ Interrupt Matrix │  ← software-configurable N:M routing
+  │  (IN: ~50 src)  │
+  │  (OUT: 32 CPU)  │
+  └────────┬────────┘
+           │
+           ▼
+  CPU interrupt inputs 0–31
+  (each mapped to mip bit position)
+```
+
+There is no global pending array and no claim/complete cycle. The matrix is configured once at boot via `esp_intr_alloc()` in ESP-IDF; at runtime, the CPU takes a trap, reads `mcause`, and dispatches directly.
+
+### Measurement Setup
+
+`rdcycle` exists but is **32-bit only** on RV32 (no `rdcycleh` accessible in M-mode without additional CSR reads):
+
+```c
+static inline uint32_t rdcycle32(void)
+{
+    uint32_t cycles;
+    asm volatile ("rdcycle %0" : "=r"(cycles));
+    return cycles;
+}
+```
+
+At 160 MHz, the 32-bit counter wraps every ~26 seconds — sufficient for single-interrupt measurements.
+
+Trap entry latency is measured by toggling a GPIO and capturing `rdcycle` at the first instruction of the ISR — same methodology as the PLIC `latency-profiler`, but in bare-metal context.
+
+**Expected baseline**: ~8–15 cycles trap entry (no OS context save, no PLIC claim MMIO).
+This is the theoretical floor that all Linux/PLIC/AIA paths add overhead on top of.
+
+### Development Setup
+
+```bash
+# Install ESP-IDF
+git clone --recursive https://github.com/espressif/esp-idf.git
+cd esp-idf && ./install.sh esp32c3
+source export.sh
+
+# Build and flash
+idf.py -p /dev/ttyUSB0 build flash monitor
+
+# JTAG (OpenOCD)
+openocd -f board/esp32c3-builtin.cfg
+```
+
+---
+
+## Runtime PLIC Base Detection (Linux boards)
+
+```bash
+# Method 1: device tree
+find /sys/firmware/devicetree/base -name "compatible" \
+  | xargs grep -l "sifive,plic\|riscv,plic0" 2>/dev/null \
+  | xargs -I{} dirname {} \
+  | xargs -I{} cat {}/reg | xxd | head -2
+
+# Method 2: iomem
+grep -i plic /proc/iomem
+
+# Method 3: kernel log
+dmesg | grep -i "plic\|interrupt-controller"
+```
+
+---
+
+## `/dev/mem` Access (plic-inspector userspace backend)
+
+```c
+int fd = open("/dev/mem", O_RDWR | O_SYNC);
+void *plic = mmap(NULL, PLIC_SIZE, PROT_READ | PROT_WRITE,
+                  MAP_SHARED, fd, PLIC_BASE);
+```
+
+Requires `CONFIG_STRICT_DEVMEM=n` or `CAP_SYS_RAWIO`. Kernel module backend is preferred for repeated measurements (avoids mmap overhead per run).

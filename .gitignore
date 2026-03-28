@@ -1,0 +1,35 @@
+*.o
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+*.order
+*.symvers
+*.cmd
+.tmp_versions/
+Module.symvers
+modules.builtin
+modules.order
+
+# Userspace build artifacts
+build/
+*.a
+*.so
+
+# Editor
+.vscode/
+*.swp
+*~
+
+# Test / CI artifacts
+*.cpio.gz
+
+# Compiled userspace binaries
+src/plic-inspector/plic-inspector
+src/klipper-optimizer/plic_setprio
+
+# Results / data files
+*.csv
+*.log
+results/
+data/
