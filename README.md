@@ -109,6 +109,22 @@ sudo cat /sys/kernel/debug/plic_latency/stats
 
 ---
 
+## Build
+
+```bash
+# Cross-compile against a generic kernel tree
+make -C src/latency-profiler KDIR=/path/to/linux ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu-
+
+# Orange Pi RV2 (SpacemiT K1, kernel 6.6.63-ky)
+make -C src/latency-profiler orangepi      # ORANGEPI_KDIR=/workspace_riscv/linux-orangepi
+```
+
+**Kernel compatibility note:** `hrtimer_setup()` was added in Linux 6.8. On older kernels
+(e.g. 6.6.63-ky) the latency-profiler uses `hrtimer_init()` + `.function =` assignment
+instead. The source handles both via the single backcompat form.
+
+---
+
 ## Requirements
 
 - Cross-compiler: `gcc-riscv64-linux-gnu` (for module build and initramfs)
