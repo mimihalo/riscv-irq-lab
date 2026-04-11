@@ -2,12 +2,17 @@
 /*
  * plic_latency.c — RISC-V PLIC interrupt latency profiler
  *
- * Measures cycles from IRQ assertion to first instruction of irq_handler
- * via rdcycle CSR. Exposes results through debugfs.
+ * Measures nanosecond latency from IRQ assertion to first instruction of
+ * irq_handler via ktime_get_raw_fast_ns(). Exposes results through debugfs.
+ *
+ * NOTE: rdcycle is NOT used. On SpacemiT X60 (K1 SoC), rdcycle returns
+ * different physical counters in hrtimer vs hardirq context, making t1-t0
+ * meaningless. ktime_get_raw_fast_ns() is consistent across all contexts.
  *
  * Trigger modes:
- *   GPIO auto-trigger: insmod plic_latency.ko irq=<n> trigger_gpio=<g>
- *   Manual trigger:    echo 1 > /sys/kernel/debug/plic_latency/trigger
+ *   GPIO loopback:  insmod plic_latency.ko input_gpio=<g> trigger_gpio=<g>
+ *   Direct IRQ:     insmod plic_latency.ko irq_num=<n> trigger_gpio=<g>
+ *   Manual trigger: echo 1 > /sys/kernel/debug/plic_latency/trigger
  *
  * Read results:
  *   cat /sys/kernel/debug/plic_latency/stats
@@ -25,9 +30,11 @@
 #include <linux/spinlock.h>
 #include <linux/hrtimer.h>
 #include <linux/ktime.h>
+#include <linux/timekeeping.h>
 #include <linux/sort.h>
 #include <linux/math64.h>
 #include <linux/gpio.h>
+#include <linux/irq.h>
 #include <linux/uaccess.h>
 
 #define MODULE_NAME     "plic_latency"
@@ -58,7 +65,7 @@ MODULE_PARM_DESC(warmup_samples, "Warm-up samples to discard");
 /*
  * trigger_gpio: GPIO output pin connected to the IRQ input via loopback wire.
  * When set, an hrtimer fires at trigger_hz and toggles this pin, recording
- * t0 = rdcycle immediately after the gpio write.
+ * t0 = ktime_get_raw_fast_ns() immediately before the gpio write.
  *
  * For SoC GPIOs (non-sleeping), gpio_set_value() in hrtimer context is safe.
  * Do NOT use GPIO expanders (I2C/SPI-based) here — they may sleep.
@@ -71,6 +78,18 @@ static int trigger_hz = 1000;
 module_param(trigger_hz, int, 0644);
 MODULE_PARM_DESC(trigger_hz, "Auto-trigger rate in Hz (default 1000)");
 
+/*
+ * input_gpio: GPIO input pin connected to trigger_gpio via loopback wire.
+ * When set, the module calls gpio_to_irq() internally to resolve the IRQ
+ * number and registers an exclusive (non-shared) handler on that IRQ.
+ * This is required for GPIO-sourced IRQs because the GPIO controller
+ * registers the cascade IRQ (IRQ 13 on Orange Pi RV2) without IRQF_SHARED,
+ * and each GPIO line has its own chained IRQ number from gpio_to_irq().
+ */
+static int input_gpio = -1;
+module_param(input_gpio, int, 0444);
+MODULE_PARM_DESC(input_gpio, "GPIO input pin for loopback IRQ (-1 = use irq_num directly)");
+
 /* ------------------------------------------------------------------ */
 /* Measurement state                                                    */
 /* ------------------------------------------------------------------ */
@@ -81,7 +100,7 @@ struct latency_stats {
 	u64 min_cycles;
 	u64 max_cycles;
 	u64 sum_cycles;
-	u64 sum_sq_cycles;   /* for stddev: Σ(delta²), valid while delta < ~4M cycles */
+	u64 sum_sq_cycles;   /* for stddev: Σ(delta²), valid while delta < ~9.6M ns */
 	u64 count;
 	u64 warmup_remaining;
 
@@ -96,8 +115,21 @@ struct latency_stats {
 
 static struct latency_stats stats;
 
-/* t0: cycle count recorded just after GPIO assertion (set by trigger side) */
+/* t0: ktime_get_raw_fast_ns() timestamp recorded just before GPIO assertion */
 static atomic64_t t0_cycles = ATOMIC64_INIT(0);
+
+/*
+ * Diagnostics (written from hrtimer/handler, read from debugfs).
+ * Plain u64 is sufficient on 64-bit RISC-V; reads in process context
+ * may tear but are only used for debugging, not measurement.
+ */
+static u64 diag_last_hrtimer_rdcycle;  /* last ktime_get_raw_fast_ns() stored as t0 */
+static u64 diag_t0_zero_count;         /* handler calls where t0 was already 0 */
+static u64 diag_handler_total;         /* total handler invocations */
+static u64 diag_delta_too_large;       /* samples rejected: delta > 5M ns (5 ms) */
+static u64 diag_last_delta;            /* last delta seen (even if rejected) */
+static u64 diag_last_t1;              /* last t1 from handler */
+static u64 diag_last_t0_in_handler;   /* last t0 seen in handler */
 
 /* CPU frequency in Hz for cycle→ns conversion */
 static u64 cpu_freq_hz = 1000000000ULL;  /* default: 1 GHz */
@@ -109,14 +141,24 @@ static struct hrtimer trigger_timer;
 static ktime_t trigger_period;
 
 /* ------------------------------------------------------------------ */
-/* rdcycle helper                                                       */
+/* Timestamp helper                                                     */
+/*                                                                      */
+/* SpacemiT X60 (K1 SoC) quirk: rdcycle returns different counters in  */
+/* hrtimer (softirq) vs GPIO hardirq context — t0 and t1 end up on     */
+/* different timebases, making raw delta meaningless. Additionally,     */
+/* rdcycle is frozen during hardirq on this SoC.                        */
+/*                                                                      */
+/* Use ktime_get_raw_fast_ns() instead: consistent nanosecond wall-     */
+/* clock across all kernel contexts (hardirq/softirq/process), no       */
+/* privilege gating, and safe to call without locking.                  */
+/*                                                                      */
+/* Display: cpu_freq_hz converts ns→cycles for the stats output.        */
+/* Set cpu_freq_hz = 1000000000 to display in nanoseconds directly.     */
 /* ------------------------------------------------------------------ */
 
 static inline u64 read_cycle(void)
 {
-	u64 cycles;
-	asm volatile("rdcycle %0" : "=r"(cycles));
-	return cycles;
+	return ktime_get_raw_fast_ns();
 }
 
 /* ------------------------------------------------------------------ */
@@ -130,19 +172,27 @@ static irqreturn_t latency_irq_handler(int irq, void *dev_id)
 	u64 delta;
 	unsigned long flags;
 
-	if (t0 == 0)
+	diag_handler_total++;
+	if (t0 == 0) {
+		diag_t0_zero_count++;
 		return IRQ_HANDLED;  /* No pending t0 — spurious or out-of-order */
+	}
 
 	/*
-	 * Reject implausibly large deltas.
+	 * Reject implausibly large deltas (units: nanoseconds from ktime).
 	 * Upper bound is also constrained by sum_sq_cycles overflow:
 	 *   sum_sq ≤ MAX_SAMPLES × delta² must fit in u64 (2^63)
-	 *   → delta_max = sqrt(2^63 / MAX_SAMPLES) ≈ 9.6M cycles at n=100K
-	 * Cap at 5M cycles (~5 ms at 1 GHz) to stay well clear of overflow.
+	 *   → delta_max = sqrt(2^63 / MAX_SAMPLES) ≈ 9.6M ns at n=100K
+	 * Cap at 5M ns (5 ms) to stay well clear of overflow.
 	 */
+	diag_last_t0_in_handler = t0;
+	diag_last_t1 = t1;
 	delta = t1 - t0;
-	if (delta > 5000000ULL)
+	diag_last_delta = delta;
+	if (delta > 5000000ULL) {
+		diag_delta_too_large++;
 		return IRQ_HANDLED;
+	}
 
 	spin_lock_irqsave(&stats_lock, flags);
 
@@ -198,12 +248,16 @@ static enum hrtimer_restart trigger_hrtimer_cb(struct hrtimer *timer)
 	 * Set t0 BEFORE the GPIO write so that fast interrupt deliveries
 	 * (where the interrupt arrives before the next instruction after the
 	 * GPIO write) are not lost. This introduces a small constant bias
-	 * (the cycles between rdcycle and the actual GPIO assertion), but
+	 * (the nanoseconds between ktime capture and actual GPIO assertion), but
 	 * that bias is fixed and can be calibrated. The alternative — setting
 	 * t0 after the GPIO write — causes fast-delivery samples to see t0==0
 	 * and be silently discarded, which biases the distribution high.
 	 */
-	atomic64_set(&t0_cycles, read_cycle());  /* t0: just before GPIO goes high */
+	{
+		u64 t0_val = read_cycle();
+		diag_last_hrtimer_rdcycle = t0_val;
+		atomic64_set(&t0_cycles, t0_val);  /* t0: just before GPIO goes high */
+	}
 	gpio_set_value(trigger_gpio, 1);
 	gpio_set_value(trigger_gpio, 0);
 
@@ -385,7 +439,7 @@ static ssize_t trigger_write(struct file *file, const char __user *buf,
 			     size_t count, loff_t *ppos)
 {
 	/*
-	 * Writing anything here captures the current rdcycle as t0.
+	 * Writing anything here captures the current ktime as t0.
 	 * The next IRQ delivery will compute latency from this point.
 	 * Use for functional testing when GPIO loopback is not available.
 	 */
@@ -406,8 +460,8 @@ static int __init plic_latency_init(void)
 {
 	int ret;
 
-	if (irq_num < 0) {
-		pr_err(MODULE_NAME ": irq parameter is required\n");
+	if (irq_num < 0 && input_gpio < 0) {
+		pr_err(MODULE_NAME ": irq_num or input_gpio is required\n");
 		return -EINVAL;
 	}
 	/*
@@ -424,12 +478,49 @@ static int __init plic_latency_init(void)
 
 	stats.warmup_remaining = warmup_samples;
 
+	/*
+	 * Resolve IRQ from input GPIO if requested.
+	 * gpio_to_irq() returns the chained IRQ dedicated to this GPIO line —
+	 * distinct from the GPIO controller's cascade IRQ — so we can register
+	 * an exclusive (non-shared) handler without conflicting with the driver.
+	 */
+	if (input_gpio >= 0) {
+		ret = gpio_request(input_gpio, MODULE_NAME "-input");
+		if (ret) {
+			pr_err(MODULE_NAME ": gpio_request(%d) for input failed: %d\n",
+			       input_gpio, ret);
+			kvfree(stats.samples);
+			return ret;
+		}
+		gpio_direction_input(input_gpio);
+
+		irq_num = gpio_to_irq(input_gpio);
+		if (irq_num < 0) {
+			pr_err(MODULE_NAME ": gpio_to_irq(%d) failed: %d\n",
+			       input_gpio, irq_num);
+			gpio_free(input_gpio);
+			kvfree(stats.samples);
+			return irq_num;
+		}
+
+		ret = irq_set_irq_type(irq_num, IRQ_TYPE_EDGE_RISING);
+		if (ret) {
+			pr_warn(MODULE_NAME ": irq_set_irq_type(%d, EDGE_RISING) failed: %d (continuing)\n",
+				irq_num, ret);
+		}
+
+		pr_info(MODULE_NAME ": input GPIO%d → IRQ %d (rising edge)\n",
+			input_gpio, irq_num);
+	}
+
 	/* Set up GPIO auto-trigger if requested */
 	if (trigger_gpio >= 0) {
 		ret = gpio_request(trigger_gpio, MODULE_NAME "-trigger");
 		if (ret) {
 			pr_err(MODULE_NAME ": gpio_request(%d) failed: %d\n",
 			       trigger_gpio, ret);
+			if (input_gpio >= 0)
+				gpio_free(input_gpio);
 			kvfree(stats.samples);
 			return ret;
 		}
@@ -446,11 +537,20 @@ static int __init plic_latency_init(void)
 
 	/* Register IRQ handler (skipped in smoke-test mode: irq_num == 0) */
 	if (irq_num > 0) {
-		ret = request_irq(irq_num, latency_irq_handler, IRQF_SHARED,
+		/*
+		 * GPIO-sourced IRQs (input_gpio >= 0) get their own dedicated
+		 * chained IRQ line — register exclusive (flags=0).
+		 * Legacy shared IRQs (irq_num passed directly) keep IRQF_SHARED.
+		 */
+		unsigned long irq_flags = (input_gpio >= 0) ? 0 : IRQF_SHARED;
+
+		ret = request_irq(irq_num, latency_irq_handler, irq_flags,
 				  MODULE_NAME, &stats);
 		if (ret) {
 			pr_err(MODULE_NAME ": failed to request IRQ %d: %d\n",
 			       irq_num, ret);
+			if (input_gpio >= 0)
+				gpio_free(input_gpio);
 			if (trigger_gpio >= 0) {
 				hrtimer_cancel(&trigger_timer);
 				gpio_free(trigger_gpio);
@@ -469,6 +569,21 @@ static int __init plic_latency_init(void)
 	debugfs_create_file("reset",       0200, debugfs_dir, NULL, &reset_fops);
 	debugfs_create_file("trigger",     0200, debugfs_dir, NULL, &trigger_fops);
 	debugfs_create_u64("cpu_freq_hz",  0644, debugfs_dir, &cpu_freq_hz);
+	/* Diagnostics — read these to understand t0 behaviour */
+	debugfs_create_u64("diag_last_hrtimer_rdcycle", 0444, debugfs_dir,
+			   &diag_last_hrtimer_rdcycle);
+	debugfs_create_u64("diag_t0_zero_count",        0444, debugfs_dir,
+			   &diag_t0_zero_count);
+	debugfs_create_u64("diag_handler_total",        0444, debugfs_dir,
+			   &diag_handler_total);
+	debugfs_create_u64("diag_delta_too_large",      0444, debugfs_dir,
+			   &diag_delta_too_large);
+	debugfs_create_u64("diag_last_delta",           0444, debugfs_dir,
+			   &diag_last_delta);
+	debugfs_create_u64("diag_last_t1",              0444, debugfs_dir,
+			   &diag_last_t1);
+	debugfs_create_u64("diag_last_t0_in_handler",   0444, debugfs_dir,
+			   &diag_last_t0_in_handler);
 
 	pr_info(MODULE_NAME ": loaded, profiling IRQ %d (warmup=%d, max_samples=%d)\n",
 		irq_num, warmup_samples, MAX_SAMPLES);
@@ -485,6 +600,8 @@ static void __exit plic_latency_exit(void)
 	debugfs_remove_recursive(debugfs_dir);
 	if (irq_num > 0)
 		free_irq(irq_num, &stats);
+	if (input_gpio >= 0)
+		gpio_free(input_gpio);
 	kvfree(stats.samples);
 	pr_info(MODULE_NAME ": unloaded\n");
 }

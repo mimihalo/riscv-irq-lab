@@ -10,7 +10,7 @@ Targets real-world RISC-V boards and is designed to expose what `/proc/interrupt
 
 | Module | Description | Status |
 |--------|-------------|--------|
-| [latency-profiler](src/latency-profiler/) | Kernel module: cycle-accurate IRQ latency via `rdcycle`; GPIO auto-trigger; P50/P95/P99/stddev | tested on QEMU · pending SBC |
+| [latency-profiler](src/latency-profiler/) | Kernel module: IRQ latency via `ktime_get_raw_fast_ns()`; GPIO loopback trigger; P50/P95/P99/stddev; histogram | tested on QEMU + Orange Pi RV2 |
 | [plic-inspector](src/plic-inspector/) | Userspace ncurses TUI for live PLIC register state; interactive priority/threshold edit | tested on QEMU · pending SBC |
 | [klipper-optimizer](src/klipper-optimizer/) | Shell script + C helper: IRQ affinity + PLIC priority tuning for 250 kHz stepper timing | pending SBC |
 | [esp32-baseline](src/esp32-baseline/) | ESP-IDF firmware: bare-metal IRQ floor on RV32IMC; quantifies Linux/PLIC overhead | pending hardware |
@@ -67,17 +67,15 @@ The **Claim/Complete** cycle:
 
 ## Development Status
 
-Module load/unload and debugfs interface validated on QEMU `virt` (kernel 7.0-rc5, RISC-V).
-Real latency numbers are pending arrival of target SBCs (Milk-V Mars, Orange Pi RV2).
-
 ```
 QEMU smoke test:  PASS  — module loads, all debugfs entries functional, reset/trigger work
-Milk-V Mars:      —     — waiting for board
-Orange Pi RV2:    —     — waiting for board
-ESP32-C3:         —     — waiting for board
+Orange Pi RV2:    PASS  — GPIO loopback latency measured; p50 = 2.75 µs @ 1000 Hz
+Milk-V Mars:      —     — board not yet available
+ESP32-C3:         —     — board not yet available
 ```
 
-See [scripts/qemu-test/](scripts/qemu-test/) for the test setup and expected output.
+See [scripts/qemu-test/](scripts/qemu-test/) for the QEMU test setup.  
+See [docs/latency-analysis.md](docs/latency-analysis.md) for full measurement results and methodology.
 
 ---
 
@@ -98,14 +96,28 @@ qemu-system-riscv64 -M virt -cpu rv64 -m 512M -nographic \
     -append 'console=ttyS0 earlycon=sbi rdinit=/init quiet'
 ```
 
-### Real hardware (once boards arrive)
+### Orange Pi RV2 (SpacemiT K1)
+
+Wire Pin 11 (GPIO71, output) → Pin 13 (GPIO72, input) on the 26-pin header, then:
 
 ```bash
-# Copy module to board, connect GPIO loopback wire, then:
-sudo insmod plic_latency.ko irq_num=65 trigger_gpio=66 trigger_hz=1000
-sleep 15
-sudo cat /sys/kernel/debug/plic_latency/stats
+# Build on host
+make -C riscv-irq-lab orangepi
+scp riscv-irq-lab/src/latency-profiler/plic_latency.ko root@<board>:~
+scp riscv-irq-lab/scripts/run-latency-test.sh root@<board>:~
+
+# Run on board via test script
+KO=~/plic_latency.ko bash ~/run-latency-test.sh \
+    --input-gpio 72 --gpio 71 --hz 1000 --samples 5000
+
+# Or load directly and read debugfs
+insmod ~/plic_latency.ko input_gpio=72 trigger_gpio=71 trigger_hz=1000
+echo 1000000000 > /sys/kernel/debug/plic_latency/cpu_freq_hz
+sleep 6 && cat /sys/kernel/debug/plic_latency/stats
 ```
+
+**Note**: `rdcycle` is broken on SpacemiT X60 in this context (reads frozen/wrong counter).
+The module uses `ktime_get_raw_fast_ns()` instead. See [docs/latency-analysis.md](docs/latency-analysis.md).
 
 ---
 

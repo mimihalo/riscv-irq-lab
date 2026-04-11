@@ -96,15 +96,15 @@ Key IRQ sources:
 
 ## Orange Pi RV2 — SpacemiT K1
 
-**Role**: cross-microarchitecture comparison; 8-core scaling study.
+**Role**: cross-microarchitecture comparison; 8-core scaling study.  
+**Status**: ✅ GPIO loopback latency measurements complete (2025-04)
 
-**SoC**: SpacemiT K1 (also found in Banana Pi BPI-F3)
-**PLIC base**: `0x10000000` — verify against DTS before use
-**Contexts**: 8 harts × 2 modes = 16 contexts
-**Max sources**: 64 (verify)
-**Core**: X60 — in-order RV64GCB_Zba_Zbb_Zbc_Zbs_V
-
-> **Verify all addresses** against `arch/riscv/boot/dts/spacemit/k1*.dtsi` before writing any MMIO. The K1 DTS is not yet in mainline as of kernel 6.8; use the vendor tree.
+**SoC**: SpacemiT K1 (also found in Banana Pi BPI-F3)  
+**Kernel**: 6.6.63-ky (vendor, SpacemiT X60 BSP)  
+**PLIC base**: `0x10000000` (verified via `/proc/iomem`)  
+**Contexts**: 8 harts × 2 modes = 16 contexts  
+**Max sources**: 64  
+**Core**: X60 — in-order, RV64GCB_Zba_Zbb_Zbc_Zbs_V  
 
 ```bash
 # Runtime detection
@@ -112,9 +112,71 @@ grep -i plic /proc/iomem
 cat /sys/firmware/devicetree/base/soc/interrupt-controller*/compatible
 ```
 
-**Why Orange Pi RV2 matters**: 8 cores on a single PLIC. The shared claim register contention
-(all 8 harts racing to read `claim` on a high-IRQ-rate workload) is measurable and
-demonstrates the scalability ceiling that AIA/IMSIC was designed to eliminate.
+### GPIO Loopback Wiring (26-pin header)
+
+```
+Pin 11 — GPIO71 — output trigger  ──wire──  GPIO72 — Pin 13 — IRQ input
+```
+
+| Signal | Header Pin | GPIO (gpiochip0) | Linux IRQ | Notes |
+|--------|-----------|-----------------|-----------|-------|
+| Trigger output | Pin 11 | GPIO71 | — | driven by hrtimer via `gpio_set_value()` |
+| IRQ input | Pin 13 | GPIO72 | **IRQ 103** | `gpio_to_irq(72)` → chained, exclusive |
+
+**Important**: IRQ 13 is the x1-gpio cascade interrupt (shared, no `IRQF_SHARED`). Do NOT
+use `irq_num=13`. Use `input_gpio=72` and let the module call `gpio_to_irq(72)` internally
+to get IRQ 103 — a dedicated chained line for GPIO72.
+
+### SpacemiT X60 `rdcycle` Quirk
+
+`rdcycle` returns values from **different physical counters** in different kernel contexts:
+
+| Context | Counter read | Observed rate |
+|---------|-------------|--------------|
+| hrtimer callback (softirq) | `time` CSR (wall-clock ref) | ~26 MHz |
+| GPIO hardirq handler | frozen / inconsistent | 0 (no increment) |
+
+This makes `t1 - t0` meaningless when t0 comes from hrtimer and t1 from hardirq.
+**`plic_latency.ko` uses `ktime_get_raw_fast_ns()` instead** — consistent nanoseconds
+across all contexts. `cpu_freq_hz` is always set to `1_000_000_000` on this board.
+
+See `docs/latency-analysis.md` for full investigation and root-cause analysis.
+
+### Measured PLIC Latency (GPIO loopback, stock kernel)
+
+| Rate | Samples | min | p50 | mean | p95 | p99 | max |
+|------|---------|-----|-----|------|-----|-----|-----|
+| 100 Hz | 2,450 | 2,833 ns | 2,916 ns | 3,889 ns | 12,500 ns | 19,083 ns | 47,750 ns |
+| 500 Hz | 5,904 | 3,875 ns | 4,000 ns | 4,681 ns |  9,583 ns | 17,375 ns | 24,625 ns |
+| 1000 Hz | 5,808 | 2,666 ns | 2,750 ns | 3,468 ns |  7,584 ns | 13,958 ns | 39,916 ns |
+
+Fast path (p50) = **2.75–4.0 µs**. Long tail driven by scheduler jitter; compresses
+significantly at higher trigger rates (interrupt path stays cache-warm).
+
+### Module Load (verified working)
+
+```bash
+# Build on host:
+make -C riscv-irq-lab orangepi
+scp riscv-irq-lab/src/latency-profiler/plic_latency.ko root@<board>:~
+
+# On board (GPIO71 ──wire── GPIO72):
+insmod ~/plic_latency.ko input_gpio=72 trigger_gpio=71 \
+    trigger_hz=1000 warmup_samples=200 num_samples=5000
+echo 1000000000 > /sys/kernel/debug/plic_latency/cpu_freq_hz
+sleep 6
+cat /sys/kernel/debug/plic_latency/stats
+
+# Or via test script:
+KO=~/plic_latency.ko bash ~/run-latency-test.sh \
+    --input-gpio 72 --gpio 71 --hz 1000 --samples 5000
+```
+
+### Why Orange Pi RV2 Matters
+
+8 cores on a single PLIC. The shared claim register contention (all 8 harts racing to
+read `claim` on a high-IRQ-rate workload) is measurable and demonstrates the scalability
+ceiling that AIA/IMSIC was designed to eliminate.
 
 **Comparison point with Milk-V Mars**:
 - Same interrupt architecture (PLIC), different core count (4 vs 8)

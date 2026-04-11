@@ -4,6 +4,9 @@ KDIR          ?= /lib/modules/$(shell uname -r)/build
 ORANGEPI_KDIR ?= /workspace_riscv/linux-orangepi
 PWD           := $(shell pwd)
 
+# orangepi build dir: ORANGEPI_KDIR by default; KDIR= on command line overrides.
+_OP_KDIR = $(if $(filter command line,$(origin KDIR)),$(KDIR),$(ORANGEPI_KDIR))
+
 all:
 	$(MAKE) -C $(KDIR) M=$(PWD) modules
 
@@ -11,8 +14,9 @@ clean:
 	$(MAKE) -C $(KDIR) M=$(PWD) clean
 
 orangepi:
-	$(MAKE) -C $(ORANGEPI_KDIR) M=$(PWD) \
+	$(MAKE) -C $(_OP_KDIR) M=$(PWD) \
 		ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- \
+		LOCALVERSION=-ky \
 		KBUILD_MODPOST_WARN=1 \
 		modules
 
