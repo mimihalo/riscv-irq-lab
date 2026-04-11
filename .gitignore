@@ -24,9 +24,11 @@ build/
 # Test / CI artifacts
 *.cpio.gz
 
-# Compiled userspace binaries
+# Compiled userspace binaries (native + cross-compiled)
 src/plic-inspector/plic-inspector
+src/plic-inspector/plic-inspector-riscv64
 src/klipper-optimizer/plic_setprio
+src/klipper-optimizer/plic_setprio-riscv64
 
 # Results / data files
 *.csv

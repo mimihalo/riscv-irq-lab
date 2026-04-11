@@ -43,11 +43,17 @@ userspace:
 	$(MAKE) -C src/klipper-optimizer CC=$(CC_NATIVE)
 
 # ── Orange Pi RV2 (SpacemiT K1, kernel 6.6.63-ky) ─────────────────────
+# Builds all components that can run on the board:
+#   - plic_latency.ko      (kernel module: IRQ latency profiler)
+#   - plic-inspector-riscv64 (userspace: live PLIC register TUI)
+#   - plic_setprio-riscv64   (userspace: PLIC priority setter for klipper)
 orangepi:
 	$(MAKE) -C src/latency-profiler KDIR=$(_OP_KDIR) \
 		ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- \
 		LOCALVERSION=-ky \
 		KBUILD_MODPOST_WARN=1
+	$(MAKE) -C src/plic-inspector    orangepi
+	$(MAKE) -C src/klipper-optimizer orangepi
 
 # ── On-board test targets (run on Orange Pi RV2, requires sudo) ───────
 # Quick smoke test — verifies module loads and all debugfs entries exist:

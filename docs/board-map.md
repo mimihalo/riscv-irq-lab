@@ -101,15 +101,16 @@ Key IRQ sources:
 
 **SoC**: SpacemiT K1 (also found in Banana Pi BPI-F3)  
 **Kernel**: 6.6.63-ky (vendor, SpacemiT X60 BSP)  
-**PLIC base**: `0x10000000` (verified via `/proc/iomem`)  
+**PLIC base**: `0xe0000000` (from DTS `x1.dtsi` and `dmesg`; PLIC not listed in `/proc/iomem`)
 **Contexts**: 8 harts × 2 modes = 16 contexts  
-**Max sources**: 64  
-**Core**: X60 — in-order, RV64GCB_Zba_Zbb_Zbc_Zbs_V  
+**Max sources**: 159 (per dmesg: "mapped 159 interrupts with 8 handlers for 16 contexts")
+**Core**: X60 — in-order, RV64GCB_Zba_Zbb_Zbc_Zbs_V
 
 ```bash
-# Runtime detection
-grep -i plic /proc/iomem
-cat /sys/firmware/devicetree/base/soc/interrupt-controller*/compatible
+# Runtime detection — NOTE: on K1, PLIC does not appear in /proc/iomem
+# Use dmesg or DTS instead:
+dmesg | grep -i plic                                   # → interrupt-controller@e0000000
+cat /sys/firmware/devicetree/base/soc/interrupt-controller*/compatible  # → riscv,plic0
 ```
 
 ### GPIO Loopback Wiring (26-pin header)
@@ -152,6 +153,42 @@ See `docs/latency-analysis.md` for full investigation and root-cause analysis.
 
 Fast path (p50) = **2.75–4.0 µs**. Long tail driven by scheduler jitter; compresses
 significantly at higher trigger rates (interrupt path stays cache-warm).
+
+### Key PLIC Source Assignments
+
+| PLIC source | /proc/interrupts hwirq | Peripheral | Notes |
+|-------------|----------------------|------------|-------|
+| 58 | IRQ 13 (Linux) | x1-gpio cascade | All GPIO IRQs delivered through this source |
+| 60 | IRQ 12 | pinctrl | — |
+| 72 | IRQ 14 | pdma | — |
+| 19 | IRQ 18 | d401d800.i2c | — |
+
+GPIO72 (loopback input) uses **PLIC source 58** (x1-gpio cascade at priority 7).
+Linux IRQ 103 is a chained IRQ within the GPIO chip domain — it does not have its own PLIC source.
+
+### plic-inspector (verified working)
+
+```bash
+# Build on host (requires: sudo apt-get install libncurses-dev:riscv64)
+make -C riscv-irq-lab orangepi
+scp riscv-irq-lab/src/plic-inspector/plic-inspector-riscv64 root@<board>:~
+
+# On board:
+sudo ~/plic-inspector-riscv64 --board orangepirv2
+# Displays live PLIC register state: priorities, pending bits, enable masks, thresholds
+```
+
+`/dev/mem` access to `0xe0000000` succeeds on 6.6.63-ky despite `CONFIG_STRICT_DEVMEM=y`
+because the PLIC is above the System RAM range (`0x7fffffff`) and the kernel permits MMIO access.
+
+**Note on priority writes**: `plic_setprio` reads work correctly. Writes to source priority
+registers report mismatches when the kernel PLIC driver holds a different value — the driver
+re-asserts its state. Use for inspection only; kernel IRQ priority management takes precedence.
+
+```bash
+# Read PLIC source priority (read-only is reliable):
+sudo ~/plic_setprio-riscv64 0xe0000000 58 7   # x1-gpio cascade (source 58): priority 7
+```
 
 ### Module Load (verified working)
 

@@ -11,8 +11,8 @@ Targets real-world RISC-V boards and is designed to expose what `/proc/interrupt
 | Module | Description | Status |
 |--------|-------------|--------|
 | [latency-profiler](src/latency-profiler/) | Kernel module: IRQ latency via `ktime_get_raw_fast_ns()`; GPIO loopback trigger; P50/P95/P99/stddev; histogram | tested on QEMU + Orange Pi RV2 |
-| [plic-inspector](src/plic-inspector/) | Userspace ncurses TUI for live PLIC register state; interactive priority/threshold edit | tested on QEMU · pending SBC |
-| [klipper-optimizer](src/klipper-optimizer/) | Shell script + C helper: IRQ affinity + PLIC priority tuning for 250 kHz stepper timing | pending SBC |
+| [plic-inspector](src/plic-inspector/) | Userspace ncurses TUI for live PLIC register state; interactive priority/threshold edit | tested on QEMU + Orange Pi RV2 |
+| [klipper-optimizer](src/klipper-optimizer/) | Shell script + C helper: IRQ affinity + PLIC priority tuning for 250 kHz stepper timing | plic_setprio cross-compiled + tested on Orange Pi RV2 |
 | [esp32-baseline](src/esp32-baseline/) | ESP-IDF firmware: bare-metal IRQ floor on RV32IMC; quantifies Linux/PLIC overhead | pending hardware |
 | [aia-compat](src/aia-compat/) | PLIC → AIA/IMSIC latency comparison; MSI vs MMIO claim benchmark | planned |
 
@@ -101,19 +101,25 @@ qemu-system-riscv64 -M virt -cpu rv64 -m 512M -nographic \
 Wire Pin 11 (GPIO71, output) → Pin 13 (GPIO72, input) on the 26-pin header, then:
 
 ```bash
-# Build on host
+# Build all components on host (requires libncurses-dev:riscv64 for plic-inspector)
 make -C riscv-irq-lab orangepi
+# Produces: plic_latency.ko, plic-inspector-riscv64, plic_setprio-riscv64
+
+# Deploy to board
 scp riscv-irq-lab/src/latency-profiler/plic_latency.ko root@<board>:~
 scp riscv-irq-lab/scripts/run-latency-test.sh root@<board>:~
+scp riscv-irq-lab/src/plic-inspector/plic-inspector-riscv64 root@<board>:~
+scp riscv-irq-lab/src/klipper-optimizer/plic_setprio-riscv64 root@<board>:~
 
-# Run on board via test script
+# IRQ latency profiler (GPIO loopback — wire Pin 11 → Pin 13 first)
 KO=~/plic_latency.ko bash ~/run-latency-test.sh \
     --input-gpio 72 --gpio 71 --hz 1000 --samples 5000
 
-# Or load directly and read debugfs
-insmod ~/plic_latency.ko input_gpio=72 trigger_gpio=71 trigger_hz=1000
-echo 1000000000 > /sys/kernel/debug/plic_latency/cpu_freq_hz
-sleep 6 && cat /sys/kernel/debug/plic_latency/stats
+# Live PLIC register TUI (PLIC base 0xe0000000 on K1)
+sudo ~/plic-inspector-riscv64 --board orangepirv2
+
+# Read PLIC source priority (0xe0000000, source 58 = x1-gpio cascade)
+sudo ~/plic_setprio-riscv64 0xe0000000 58 7
 ```
 
 **Note**: `rdcycle` is broken on SpacemiT X60 in this context (reads frozen/wrong counter).
@@ -124,11 +130,13 @@ The module uses `ktime_get_raw_fast_ns()` instead. See [docs/latency-analysis.md
 ## Build
 
 ```bash
-# Cross-compile against a generic kernel tree
+# Cross-compile latency-profiler module against a generic kernel tree
 make -C src/latency-profiler KDIR=/path/to/linux ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu-
 
-# Orange Pi RV2 (SpacemiT K1, kernel 6.6.63-ky)
-make -C src/latency-profiler orangepi      # ORANGEPI_KDIR=/workspace_riscv/linux-orangepi
+# Orange Pi RV2 (SpacemiT K1, kernel 6.6.63-ky) — all components
+# Prerequisite: sudo dpkg --add-architecture riscv64 && sudo apt-get install libncurses-dev:riscv64
+make -C riscv-irq-lab orangepi
+# Produces: plic_latency.ko, plic-inspector-riscv64, plic_setprio-riscv64
 ```
 
 **Kernel compatibility note:** `hrtimer_setup()` was added in Linux 6.8. On older kernels

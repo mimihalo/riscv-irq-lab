@@ -114,7 +114,7 @@ struct plic_board {
 static const struct plic_board plic_boards[] = {
 	{ "milkvmars",   0x0C000000, 4,  136 },
 	{ "qemu",        0x0C000000, 4,  127 },
-	{ "orangepirv2", 0x10000000, 8,   64 },
+	{ "orangepirv2", 0xe0000000, 8,  159 },  /* K1: 159 sources, 16 contexts (8 harts×2 modes) */
 	/*
 	 * T-HEAD TH1520 (Lichee Pi 4A): 4× C910 cores, PLIC at 0xE4000000.
 	 * C910 is OoO; use this board for AIA vs PLIC latency comparison.
