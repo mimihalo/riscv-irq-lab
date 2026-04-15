@@ -118,19 +118,6 @@ static struct latency_stats stats;
 /* t0: ktime_get_raw_fast_ns() timestamp recorded just before GPIO assertion */
 static atomic64_t t0_cycles = ATOMIC64_INIT(0);
 
-/*
- * Diagnostics (written from hrtimer/handler, read from debugfs).
- * Plain u64 is sufficient on 64-bit RISC-V; reads in process context
- * may tear but are only used for debugging, not measurement.
- */
-static u64 diag_last_hrtimer_rdcycle;  /* last ktime_get_raw_fast_ns() stored as t0 */
-static u64 diag_t0_zero_count;         /* handler calls where t0 was already 0 */
-static u64 diag_handler_total;         /* total handler invocations */
-static u64 diag_delta_too_large;       /* samples rejected: delta > 5M ns (5 ms) */
-static u64 diag_last_delta;            /* last delta seen (even if rejected) */
-static u64 diag_last_t1;              /* last t1 from handler */
-static u64 diag_last_t0_in_handler;   /* last t0 seen in handler */
-
 /* CPU frequency in Hz for cycle→ns conversion */
 static u64 cpu_freq_hz = 1000000000ULL;  /* default: 1 GHz */
 
@@ -172,11 +159,8 @@ static irqreturn_t latency_irq_handler(int irq, void *dev_id)
 	u64 delta;
 	unsigned long flags;
 
-	diag_handler_total++;
-	if (t0 == 0) {
-		diag_t0_zero_count++;
+	if (t0 == 0)
 		return IRQ_HANDLED;  /* No pending t0 — spurious or out-of-order */
-	}
 
 	/*
 	 * Reject implausibly large deltas (units: nanoseconds from ktime).
@@ -185,14 +169,9 @@ static irqreturn_t latency_irq_handler(int irq, void *dev_id)
 	 *   → delta_max = sqrt(2^63 / MAX_SAMPLES) ≈ 9.6M ns at n=100K
 	 * Cap at 5M ns (5 ms) to stay well clear of overflow.
 	 */
-	diag_last_t0_in_handler = t0;
-	diag_last_t1 = t1;
 	delta = t1 - t0;
-	diag_last_delta = delta;
-	if (delta > 5000000ULL) {
-		diag_delta_too_large++;
+	if (delta > 5000000ULL)
 		return IRQ_HANDLED;
-	}
 
 	spin_lock_irqsave(&stats_lock, flags);
 
@@ -216,10 +195,9 @@ static irqreturn_t latency_irq_handler(int irq, void *dev_id)
 	if (stats.sample_idx >= MAX_SAMPLES)
 		stats.samples_full = true;
 
-	/* Histogram bucket */
+	/* Histogram bucket (delta is already in nanoseconds) */
 	{
-		u64 ns = div64_u64(delta * 1000000000ULL, cpu_freq_hz);
-		u32 bucket = (u32)div_u64(ns, HIST_BUCKET_NS);
+		u32 bucket = (u32)div_u64(delta, HIST_BUCKET_NS);
 
 		if (bucket >= HIST_BUCKETS)
 			bucket = HIST_BUCKETS - 1;
@@ -238,26 +216,13 @@ unlock:
 static enum hrtimer_restart trigger_hrtimer_cb(struct hrtimer *timer)
 {
 	/*
-	 * Pulse the GPIO output high then low. The loopback wire delivers
-	 * the rising edge to the IRQ input through the PLIC.
-	 *
-	 * t0 is recorded AFTER the write instruction — this matches the
-	 * latency-analysis.md measurement model where t0 = "GPIO asserted".
+	 * Set t0 BEFORE the GPIO write. Fast interrupt deliveries may arrive
+	 * before the next instruction after the GPIO write, so setting t0 first
+	 * prevents those samples from being discarded (t0==0 guard in handler).
+	 * This adds a small fixed bias (ktime capture → GPIO assertion latency)
+	 * which is measurable and can be calibrated separately.
 	 */
-	/*
-	 * Set t0 BEFORE the GPIO write so that fast interrupt deliveries
-	 * (where the interrupt arrives before the next instruction after the
-	 * GPIO write) are not lost. This introduces a small constant bias
-	 * (the nanoseconds between ktime capture and actual GPIO assertion), but
-	 * that bias is fixed and can be calibrated. The alternative — setting
-	 * t0 after the GPIO write — causes fast-delivery samples to see t0==0
-	 * and be silently discarded, which biases the distribution high.
-	 */
-	{
-		u64 t0_val = read_cycle();
-		diag_last_hrtimer_rdcycle = t0_val;
-		atomic64_set(&t0_cycles, t0_val);  /* t0: just before GPIO goes high */
-	}
+	atomic64_set(&t0_cycles, read_cycle());
 	gpio_set_value(trigger_gpio, 1);
 	gpio_set_value(trigger_gpio, 0);
 
@@ -569,21 +534,6 @@ static int __init plic_latency_init(void)
 	debugfs_create_file("reset",       0200, debugfs_dir, NULL, &reset_fops);
 	debugfs_create_file("trigger",     0200, debugfs_dir, NULL, &trigger_fops);
 	debugfs_create_u64("cpu_freq_hz",  0644, debugfs_dir, &cpu_freq_hz);
-	/* Diagnostics — read these to understand t0 behaviour */
-	debugfs_create_u64("diag_last_hrtimer_rdcycle", 0444, debugfs_dir,
-			   &diag_last_hrtimer_rdcycle);
-	debugfs_create_u64("diag_t0_zero_count",        0444, debugfs_dir,
-			   &diag_t0_zero_count);
-	debugfs_create_u64("diag_handler_total",        0444, debugfs_dir,
-			   &diag_handler_total);
-	debugfs_create_u64("diag_delta_too_large",      0444, debugfs_dir,
-			   &diag_delta_too_large);
-	debugfs_create_u64("diag_last_delta",           0444, debugfs_dir,
-			   &diag_last_delta);
-	debugfs_create_u64("diag_last_t1",              0444, debugfs_dir,
-			   &diag_last_t1);
-	debugfs_create_u64("diag_last_t0_in_handler",   0444, debugfs_dir,
-			   &diag_last_t0_in_handler);
 
 	pr_info(MODULE_NAME ": loaded, profiling IRQ %d (warmup=%d, max_samples=%d)\n",
 		irq_num, warmup_samples, MAX_SAMPLES);

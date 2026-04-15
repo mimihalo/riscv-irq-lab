@@ -2,6 +2,7 @@
 # run-latency-test.sh — PLIC interrupt latency profiler runner
 #
 # MODES:
+#   Board preset:   sudo ./scripts/run-latency-test.sh --board milkvmars
 #   GPIO loopback:  sudo ./scripts/run-latency-test.sh --input-gpio 72 --gpio 71
 #   Monitor only:   sudo ./scripts/run-latency-test.sh --irq <n>
 #   Smoke test:     sudo ./scripts/run-latency-test.sh --smoke
@@ -9,7 +10,11 @@
 #
 # EXAMPLES:
 #   # Orange Pi RV2 loopback: Pin 13 (GPIO72) input ← wire → Pin 11 (GPIO71) output
+#   sudo ./scripts/run-latency-test.sh --board orangepirv2
 #   sudo ./scripts/run-latency-test.sh --input-gpio 72 --gpio 71 --hz 500
+#   # Milk-V Mars loopback: Pin 31 (GPIO45) input ← wire → Pin 29 (GPIO44) output
+#   sudo ./scripts/run-latency-test.sh --board milkvmars
+#   sudo ./scripts/run-latency-test.sh --input-gpio 45 --gpio 44 --hz 1000
 #   sudo ./scripts/run-latency-test.sh --irq 18 --freq 1600000000
 #   sudo ./scripts/run-latency-test.sh --smoke
 
@@ -32,16 +37,19 @@ TRIGGER_HZ=1000
 INTERVAL=3             # live refresh interval (seconds)
 SMOKE=0
 LIST_IRQS=0
+BOARD=""               # board preset name (orangepirv2, milkvmars)
 
 # ── Usage ──────────────────────────────────────────────────────────────
 usage() {
     cat <<EOF
-Usage: sudo $0 --input-gpio <g> --gpio <g> [options]   # GPIO loopback (recommended)
+Usage: sudo $0 --board <name> [options]                      # board preset (recommended)
+       sudo $0 --input-gpio <g> --gpio <g> [options]   # GPIO loopback (manual)
        sudo $0 --irq <n> [--gpio <g>] [options]         # direct IRQ number
        sudo $0 --smoke
        sudo $0 --list-irqs
 
 Options:
+  --board <name>    Board preset: orangepirv2, milkvmars (sets GPIO pins automatically)
   --input-gpio <g>  GPIO input pin for loopback (module resolves IRQ via gpio_to_irq)
   --irq <n>         IRQ number to profile (required if --input-gpio not used)
   --gpio <g>        GPIO output pin for loopback auto-trigger
@@ -53,9 +61,9 @@ Options:
   --smoke           Quick smoke test: load irq=0, verify debugfs, unload
   --list-irqs       Print /proc/interrupts and exit (no root required)
 
-Orange Pi RV2 GPIO loopback example (26-pin header):
-  Pin 11 = GPIO71 (output trigger)  ←wire→  Pin 13 = GPIO72 (input IRQ)
-  sudo $0 --input-gpio 72 --gpio 71 --hz 500
+Board presets:
+  orangepirv2   Pin 11 (GPIO71 output) ←wire→ Pin 13 (GPIO72 input)
+  milkvmars     Pin 29 (GPIO44 output) ←wire→ Pin 31 (GPIO45 input)
 EOF
     exit 1
 }
@@ -63,6 +71,7 @@ EOF
 # ── Parse args ─────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --board)       BOARD="$2";         shift 2 ;;
         --irq)         IRQ_NUM="$2";      shift 2 ;;
         --gpio)        GPIO="$2";         shift 2 ;;
         --input-gpio)  INPUT_GPIO="$2";   shift 2 ;;
@@ -77,6 +86,27 @@ while [[ $# -gt 0 ]]; do
         *) echo "Unknown option: $1" >&2; usage ;;
     esac
 done
+
+# ── Board presets ─────────────────────────────────────────────────────
+# Apply preset GPIO pins if --board is given and --input-gpio/--gpio not overridden.
+if [[ -n "$BOARD" ]]; then
+    case "$BOARD" in
+        orangepirv2)
+            [[ "$INPUT_GPIO" -lt 0 ]] && INPUT_GPIO=72
+            [[ "$GPIO" -lt 0 ]]       && GPIO=71
+            echo "Board preset: Orange Pi RV2 — GPIO71 (output) → GPIO72 (input)"
+            ;;
+        milkvmars|mars)
+            [[ "$INPUT_GPIO" -lt 0 ]] && INPUT_GPIO=45
+            [[ "$GPIO" -lt 0 ]]       && GPIO=44
+            echo "Board preset: Milk-V Mars — GPIO44 (output) → GPIO45 (input)"
+            ;;
+        *)
+            echo "ERROR: unknown board preset '$BOARD' (known: orangepirv2, milkvmars)" >&2
+            exit 1
+            ;;
+    esac
+fi
 
 # ── List IRQs mode ─────────────────────────────────────────────────────
 if [[ "$LIST_IRQS" -eq 1 ]]; then

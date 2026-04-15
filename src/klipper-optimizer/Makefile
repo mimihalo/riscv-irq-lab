@@ -14,7 +14,12 @@ orangepi: plic_setprio.c
 	$(ORANGEPI_CC) $(CFLAGS) -o plic_setprio-riscv64 $<
 	@echo "Built: plic_setprio-riscv64  (riscv64)"
 
+# Cross-compiled binary for Milk-V Mars (StarFive JH7110, riscv64)
+mars: plic_setprio.c
+	$(ORANGEPI_CC) $(CFLAGS) -o plic_setprio-riscv64 $<
+	@echo "Built: plic_setprio-riscv64  (riscv64)"
+
 clean:
 	rm -f plic_setprio plic_setprio-riscv64
 
-.PHONY: all clean orangepi
+.PHONY: all clean orangepi mars

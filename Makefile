@@ -2,12 +2,14 @@ KDIR          ?= /lib/modules/$(shell uname -r)/build
 ARCH          ?= riscv
 CROSS_COMPILE ?= riscv64-linux-gnu-
 ORANGEPI_KDIR ?= /workspace_riscv/linux-orangepi
+MARS_KDIR     ?= /workspace_riscv/mars-buildroot-sdk/linux
 
 # orangepi build dir: use KDIR if explicitly given on command line,
 # otherwise fall back to ORANGEPI_KDIR (default: /workspace_riscv/linux-orangepi).
 # Usage: make orangepi                          → uses ORANGEPI_KDIR
 #        make orangepi KDIR=/other/riscv-tree   → uses that tree instead
 _OP_KDIR = $(if $(filter command line,$(origin KDIR)),$(KDIR),$(ORANGEPI_KDIR))
+_MARS_KDIR = $(if $(filter command line,$(origin KDIR)),$(KDIR),$(MARS_KDIR))
 
 # Native compiler for host-side userspace tools (plic-inspector, klipper-optimizer)
 CC_NATIVE ?= gcc
@@ -17,7 +19,7 @@ CC_NATIVE ?= gcc
 # which produces errors like "missing argument to -march=" and "-mrecord-mcount".
 _KDIR_IS_RISCV := $(shell grep -qs '^CONFIG_RISCV=y' $(KDIR)/.config 2>/dev/null && echo y)
 
-.PHONY: all modules userspace orangepi clean test list-irqs sync-config
+.PHONY: all modules userspace orangepi mars clean test list-irqs sync-config
 
 all: modules userspace
 
@@ -54,6 +56,19 @@ orangepi:
 		KBUILD_MODPOST_WARN=1
 	$(MAKE) -C src/plic-inspector    orangepi
 	$(MAKE) -C src/klipper-optimizer orangepi
+
+# ── Milk-V Mars (StarFive JH7110, kernel 5.15) ───────────────────────
+# Builds all components that can run on the board:
+#   - plic_latency.ko        (kernel module: IRQ latency profiler)
+#   - plic-inspector-riscv64  (userspace: live PLIC register TUI)
+#   - plic_setprio-riscv64    (userspace: PLIC priority setter)
+mars:
+	$(MAKE) -C src/latency-profiler KDIR=$(_MARS_KDIR) \
+		ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu-
+	@# Strip .eh_frame to avoid R_RISCV_SET6/SUB6 relocations unsupported by 5.15 module loader
+	find src/latency-profiler -name '*.ko' -exec riscv64-linux-gnu-objcopy --remove-section=.eh_frame --remove-section=.rela.eh_frame {} \;
+	$(MAKE) -C src/plic-inspector    mars
+	$(MAKE) -C src/klipper-optimizer mars
 
 # ── On-board test targets (run on Orange Pi RV2, requires sudo) ───────
 # Quick smoke test — verifies module loads and all debugfs entries exist:

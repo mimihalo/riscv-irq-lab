@@ -58,6 +58,7 @@ cat /sys/firmware/devicetree/base/soc/interrupt-controller@c000000/compatible
 ## Milk-V Mars — StarFive JH7110
 
 **Role**: primary real-hardware benchmark target for all PLIC and latency work.
+**Status**: ✅ GPIO loopback latency measurements complete (2026-04)
 
 **PLIC base**: `0x0C000000`
 **Contexts**: 5 harts × 2 modes = 10 contexts (Hart 0 = S7 monitor core, Harts 1–4 = U74)
@@ -91,6 +92,65 @@ Key IRQ sources:
 - Hart 2: Linux scheduler + USB + network
 - Hart 3: stepper timer — isolated via `isolcpus=3 nohz_full=3 rcu_nocbs=3`
 - Hart 4: spare / side-channel attacker hart
+
+### GPIO Loopback Wiring (40-pin header)
+
+```
+Pin 29 — GPIO44 — output trigger  ──wire──  GPIO45 — Pin 31 — IRQ input
+```
+
+| Signal | Header Pin | GPIO (gpiochip0) | Linux IRQ | Notes |
+|--------|-----------|-----------------|-----------|-------|
+| Trigger output | Pin 29 | GPIO44 | — | driven by hrtimer via `gpio_set_value()` |
+| IRQ input | Pin 31 | GPIO45 | **IRQ 61** | `gpio_to_irq(45)` → chained, exclusive |
+
+**Important**: PLIC source 86 is the system GPIO cascade (`13040000.gpio`). Do NOT
+use `irq_num=86`. Use `input_gpio=45` and let the module call `gpio_to_irq(45)` internally
+to get IRQ 61 — a dedicated chained line for GPIO45.
+
+### JH7110 GPIO Controllers
+
+| Bank | DTS node | gpiochip | Pin count | PLIC source |
+|------|----------|----------|-----------|-------------|
+| System GPIO | `gpio@13040000` | gpiochip0 | 64 (GPIO0–63) | 86 |
+| AON GPIO | `gpio@17020000` | gpiochip1 (offset 64) | 4 (GPIOA0–3) | 85 |
+
+### Measured PLIC Latency (GPIO loopback, stock kernel 5.15)
+
+| Rate | Samples | min | p50 | mean | p95 | p99 | max |
+|------|---------|-----|-----|------|-----|-----|-----|
+| 1000 Hz | 28,392 | 6,000 ns | 20,750 ns | 20,992 ns | 25,250 ns | 25,500 ns | 73,500 ns |
+
+**p50 = 20.75 µs** — ~7.5× slower than Orange Pi RV2 (p50=2.75 µs at same rate).
+Bimodal distribution: fast path cluster at 6–10 µs, dominant peak at 12–25 µs.
+Likely contributors: U74 in-order pipeline stalls, JH7110 GPIO controller driver overhead,
+kernel 5.15 interrupt path (older than 6.6.63-ky on K1).
+
+### Module Load (verified working)
+
+```bash
+# Build on host:
+make -C riscv-irq-lab mars
+scp riscv-irq-lab/src/latency-profiler/plic_latency.ko root@10.0.4.202:~/riscv-labs/irq/
+
+# On board (GPIO44 ──wire── GPIO45):
+insmod ~/riscv-labs/irq/plic_latency.ko input_gpio=45 trigger_gpio=44 \
+    trigger_hz=1000 warmup_samples=200 num_samples=10000
+echo 1000000000 > /sys/kernel/debug/plic_latency/cpu_freq_hz
+sleep 15
+cat /sys/kernel/debug/plic_latency/stats
+cat /sys/kernel/debug/plic_latency/histogram
+rmmod plic_latency
+```
+
+### plic-inspector (verified working)
+
+```bash
+sudo ~/riscv-labs/irq/plic-inspector --board milkvmars
+```
+
+`/dev/mem` access to `0x0c000000` succeeds because `CONFIG_STRICT_DEVMEM` is **not set**.
+Note: `devmem` is not installed; use `busybox devmem` for manual register reads.
 
 ---
 

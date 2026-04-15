@@ -23,10 +23,16 @@ orangepi: $(SRCS) $(HEADERS)
 		-o $(TARGET)-riscv64 $(SRCS) $(ORANGEPI_LDFLAGS)
 	@echo "Built: $(TARGET)-riscv64  (riscv64, uses --board orangepirv2)"
 
+# Cross-compiled binary for Milk-V Mars (StarFive JH7110, riscv64)
+mars: $(SRCS) $(HEADERS)
+	$(ORANGEPI_CC) $(ORANGEPI_CFLAGS) \
+		-o $(TARGET)-riscv64 $(SRCS) $(ORANGEPI_LDFLAGS)
+	@echo "Built: $(TARGET)-riscv64  (riscv64, uses --board milkvmars)"
+
 clean:
 	rm -f $(TARGET) $(TARGET)-riscv64
 
 install: $(TARGET)
 	install -m 755 $(TARGET) /usr/local/bin/
 
-.PHONY: all clean install orangepi
+.PHONY: all clean install orangepi mars

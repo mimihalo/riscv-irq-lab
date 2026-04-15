@@ -70,7 +70,7 @@ The **Claim/Complete** cycle:
 ```
 QEMU smoke test:  PASS  — module loads, all debugfs entries functional, reset/trigger work
 Orange Pi RV2:    PASS  — GPIO loopback latency measured; p50 = 2.75 µs @ 1000 Hz
-Milk-V Mars:      —     — board not yet available
+Milk-V Mars:      PASS  — GPIO loopback (GPIO44→GPIO45); p50 = 20.75 µs @ 1000 Hz
 ESP32-C3:         —     — board not yet available
 ```
 
