@@ -1,42 +1,31 @@
 # plic-inspector
 
-Real-time terminal UI for PLIC register state — like `htop` but for your interrupt controller.
+An ncurses UI for PLIC hardware source priority/pending bits and explicitly
+selected contexts' enable/threshold registers. Claim registers are never read.
 
-## What It Shows
-
-```
-PLIC Inspector v0.1  [VisionFive 2 / JH7110]  base=0x0C000000
-────────────────────────────────────────────────────────────────
-IRQ  Name            Priority  Pending  H0-En  H1-En  H2-En  H3-En
-  1  uart@10000000      3         .       ✓      .      .      .
-  2  uart@10010000      3         .       ✓      .      .      .
- 32  timer              7         .       ✓      ✓      ✓      ✓
- 65  gpio[0]            5        ●        ✓      .      .      .
- 66  gpio[1]            5         .       ✓      .      .      .
-
-Threshold:  H0=0  H1=0  H2=7  H3=0
-Claim/Complete: last claim H0=65  H1=0  H2=0  H3=0
-
-[q]uit  [r]eset  [+/-] change priority  [t] edit threshold  [h]elp
-```
-
-## Build
-
-```bash
+```sh
 make
+./plic-inspector --board milkvmars --show-config
+sudo ./plic-inspector --board milkvmars
+sudo ./plic-inspector --base 0x0c000000 --contexts 2,4,6,8 --max-irq 136
 ```
 
-Requires: ncurses-dev, `/dev/mem` access (root), or kernel module backend.
+`--show-config` prints the resolved register offsets without opening `/dev/mem`.
+`--contexts` supplies hardware context IDs from the platform's DT
+`interrupts-extended` ordering. The Milk-V Mars preset uses hart IDs 1–4 and
+S-mode contexts 2,4,6,8. QEMU uses 1,3,5,7; Orange Pi RV2 uses 1,3,…,15.
+Verify presets against the running firmware/DT before editing hardware.
 
-## Backend Options
+Columns are labeled `C<context>`, not Linux CPU numbers. `t` asks for a displayed
+column index and threshold; `+`/`-` change the selected hardware source priority.
+`--harts N` is retained to select the first N configured columns. A custom base
+requires an explicit `--contexts` list, with at most eight contexts numbered 0–15.
+`--max-irq N` includes source N; source zero is reserved. `q` quits.
 
-- `--devmem`: direct `/dev/mem` mapping (requires `CONFIG_STRICT_DEVMEM=n`)
-- `--kmod`: use companion kernel module for safe register access (recommended)
-- `--dtb-base`: manually specify PLIC base address (hex)
+Linux IRQ numbers and PLIC source IDs are different namespaces. The old automatic
+name lookup by equal numeric IDs was removed: the UI now labels Linux IRQ mapping
+as unresolved. A GPIO child's local hwirq is not its parent PLIC source.
 
-## Usage
-
-```bash
-sudo ./plic-inspector --board visionfive2
-sudo ./plic-inspector --dtb-base 0x0C000000 --harts 4
-```
+Build requires ncurses development headers. Runtime uses `/dev/mem` with suitable
+permissions; there is no companion kernel backend. Earlier README flags such as
+`--kmod`, `--devmem`, `--dtb-base` and `--set-priority` were not implemented.

@@ -61,16 +61,16 @@ cat /sys/firmware/devicetree/base/soc/interrupt-controller@c000000/compatible
 **Status**: ✅ GPIO loopback latency measurements complete (2026-04)
 
 **PLIC base**: `0x0C000000`
-**Contexts**: 5 harts × 2 modes = 10 contexts (Hart 0 = S7 monitor core, Harts 1–4 = U74)
+**Contexts**: 9 entries in DT interrupts-extended: hart0 M only, then hart1–4 M/S pairs. Linux CPU IDs are separate from hart IDs.
 **Max sources**: 136
 **Priority bits**: 3 (max priority = 7)
 
 ```
 S-mode context addresses (Linux harts 1–4):
-  Hart 1 S-mode → context 3  → threshold: 0x0C203000, claim: 0x0C203004
-  Hart 2 S-mode → context 5  → threshold: 0x0C205000, claim: 0x0C205004
-  Hart 3 S-mode → context 7  → threshold: 0x0C207000, claim: 0x0C207004
-  Hart 4 S-mode → context 9  → threshold: 0x0C209000, claim: 0x0C209004
+  Hart 1 S-mode → context 2  → threshold: 0x0C202000, claim: 0x0C202004
+  Hart 2 S-mode → context 4  → threshold: 0x0C204000, claim: 0x0C204004
+  Hart 3 S-mode → context 6  → threshold: 0x0C206000, claim: 0x0C206004
+  Hart 4 S-mode → context 8  → threshold: 0x0C208000, claim: 0x0C208004
 ```
 
 Key IRQ sources:
@@ -199,7 +199,7 @@ to get IRQ 103 — a dedicated chained line for GPIO72.
 
 This makes `t1 - t0` meaningless when t0 comes from hrtimer and t1 from hardirq.
 **`plic_latency.ko` uses `ktime_get_raw_fast_ns()` instead** — consistent nanoseconds
-across all contexts. `cpu_freq_hz` is always set to `1_000_000_000` on this board.
+across these measurement paths. The current profiler reports ns directly; the legacy `cpu_freq_hz` setting is unused.
 
 See `docs/latency-analysis.md` for full investigation and root-cause analysis.
 

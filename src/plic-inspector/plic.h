@@ -23,7 +23,7 @@
 
 /*
  * Interrupt enable: 1 bit per source per context, packed into 32-bit words.
- * context = hart_id * 2 + mode  (mode: 0=M-mode, 1=S-mode)
+ * Context numbering is platform-specific; use DT interrupts-extended order.
  * Each context occupies 0x80 bytes (enough for 1024 sources).
  */
 #define PLIC_ENABLE_OFF(ctx, word) (0x002000 + (ctx) * 0x80 + (word) * 4)
@@ -99,8 +99,9 @@ static inline void plic_set_threshold(volatile void *base, int ctx, uint32_t thr
 /* Board presets                                                        */
 /* ------------------------------------------------------------------ */
 
-#define PLIC_MAX_SOURCES  136
+#define PLIC_MAX_SOURCES  1023
 #define PLIC_MAX_CONTEXTS 16
+#define PLIC_MAX_HARTS    8
 #define PLIC_MMAP_SIZE    (4 * 1024 * 1024)   /* 4 MB covers all registers */
 
 struct plic_board {
@@ -108,26 +109,27 @@ struct plic_board {
 	uint64_t    base;
 	int         num_harts;
 	int         num_sources;
-	/* S-mode context index = hart_id * 2 + 1 for most SoCs */
+	int         hart_ids[PLIC_MAX_HARTS];
+	int         smode_contexts[PLIC_MAX_HARTS];
 };
 
 static const struct plic_board plic_boards[] = {
-	{ "milkvmars",   0x0C000000, 4,  136 },
-	{ "qemu",        0x0C000000, 4,  127 },
-	{ "orangepirv2", 0xe0000000, 8,  159 },  /* K1: 159 sources, 16 contexts (8 harts×2 modes) */
+	{ "milkvmars",   0x0C000000, 4, 136, {1,2,3,4}, {2,4,6,8} },
+	{ "qemu",        0x0C000000, 4, 127, {0,1,2,3}, {1,3,5,7} },
+	{ "orangepirv2", 0xe0000000, 8, 159, {0,1,2,3,4,5,6,7}, {1,3,5,7,9,11,13,15} },  /* K1: 159 sources, 16 contexts (8 harts×2 modes) */
 	/*
 	 * T-HEAD TH1520 (Lichee Pi 4A): 4× C910 cores, PLIC at 0xE4000000.
 	 * C910 is OoO; use this board for AIA vs PLIC latency comparison.
 	 * Ref: TH1520 datasheet §12.2
 	 */
-	{ "th1520",      0xE4000000, 4,   64 },
-	{ NULL, 0, 0, 0 }
+	{ "th1520",      0xE4000000, 4, 64, {0,1,2,3}, {1,3,5,7} },
+	{ .name = NULL }
 };
 
-/* S-mode context index for a given hart (standard layout: ctx = hart*2+1) */
-static inline int plic_smode_ctx(int hart)
+/* Preset positions are not Linux CPU IDs. Verify against the running DT. */
+static inline int plic_smode_ctx(const struct plic_board *board, int index)
 {
-	return hart * 2 + 1;
+    return index >= 0 && index < board->num_harts ? board->smode_contexts[index] : -1;
 }
 
 #endif /* PLIC_H */

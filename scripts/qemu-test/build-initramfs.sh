@@ -14,6 +14,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 OUTPUT="${1:-$SCRIPT_DIR/initramfs.cpio.gz}"
 WORK_DIR="$(mktemp -d /tmp/initramfs-XXXXXX)"
 CROSS="${CROSS_COMPILE:-riscv64-linux-gnu-}"
+trap 'rm -rf -- "$WORK_DIR"' EXIT
 
 echo "Building initramfs in $WORK_DIR"
 echo "  Repo root: $REPO_ROOT"
@@ -41,11 +42,12 @@ if [[ ! -f "$KO" ]]; then
     exit 1
 fi
 cp "$KO" "$WORK_DIR/lib/modules/"
+cp "$REPO_ROOT/tests/latency_regression.ko" "$WORK_DIR/lib/modules/"
 echo "  → Included $(basename "$KO")"
 
 # ---- Pack as cpio ----
 echo "Packing initramfs ..."
-(cd "$WORK_DIR" && find . | cpio -oH newc 2>/dev/null | gzip -9) > "$OUTPUT"
+(cd "$WORK_DIR" && find . | cpio -oH newc --owner=0:0 2>/dev/null | gzip -9) > "$OUTPUT"
 echo "  → $OUTPUT ($(du -h "$OUTPUT" | cut -f1))"
 
 # ---- Cleanup ----

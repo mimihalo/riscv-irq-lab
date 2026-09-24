@@ -35,3 +35,4 @@ src/klipper-optimizer/plic_setprio-riscv64
 *.log
 results/
 data/
+__pycache__/

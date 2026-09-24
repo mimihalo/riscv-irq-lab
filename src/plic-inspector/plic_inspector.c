@@ -5,15 +5,15 @@
 /*
  * plic_inspector.c — Real-time ncurses TUI for PLIC register state
  *
- * Displays per-source priority, pending status, per-hart enable bits,
- * and per-hart threshold. Allows interactive priority and threshold edits.
+ * Displays per-source priority, pending status, per-context enable bits,
+ * and per-context threshold. Allows interactive priority and threshold edits.
  *
  * Requires root (CAP_SYS_RAWIO) for /dev/mem access.
- * Requires CONFIG_STRICT_DEVMEM=n or /proc/sys/vm/mmap_min_addr=0 on some boards.
+ * Access remains subject to the kernel devmem policy.
  *
  * Build:  make
  * Usage:  sudo ./plic-inspector --board milkvmars
- *         sudo ./plic-inspector --base 0x0C000000 --harts 4
+ *         sudo ./plic-inspector --base 0x0C000000 --contexts 2,4,6,8
  */
 
 #include <stdio.h>
@@ -30,110 +30,11 @@
 #include <ncurses.h>
 
 #include "plic.h"
+#include "config.h"
 
-/* ------------------------------------------------------------------ */
-/* IRQ name table (parsed from /proc/interrupts)                       */
-/* ------------------------------------------------------------------ */
-
-#define MAX_IRQS 256
-#define NAME_LEN  64
-
-struct irq_entry {
-	int    id;
-	char   name[NAME_LEN];
-	long   counts[8];   /* per-CPU counts, up to 8 CPUs */
-};
-
-static struct irq_entry irq_table[MAX_IRQS];
-static int              irq_table_size;
-
-static void parse_proc_interrupts(void)
-{
-	FILE *f = fopen("/proc/interrupts", "r");
-	char  line[512];
-	int   ncpus = 0;
-
-	if (!f)
-		return;
-
-	irq_table_size = 0;
-
-	while (fgets(line, sizeof(line), f)) {
-		char *p = line;
-
-		/* Header line — count CPUs */
-		if (strncmp(p, "           ", 11) == 0) {
-			char *tok = strtok(line, " \t\n");
-			ncpus = 0;
-			while (tok) {
-				if (strncmp(tok, "CPU", 3) == 0)
-					ncpus++;
-				tok = strtok(NULL, " \t\n");
-			}
-			continue;
-		}
-
-		/* IRQ line format: "  65:    1234    5678  SiFive PLIC  65  gpio-65" */
-		int irq_id = atoi(p);
-		if (irq_id <= 0)
-			continue;
-		if (irq_table_size >= MAX_IRQS)
-			break;
-
-		struct irq_entry *e = &irq_table[irq_table_size];
-		e->id = irq_id;
-		memset(e->counts, 0, sizeof(e->counts));
-		e->name[0] = '\0';
-
-		/* Skip IRQ number */
-		while (*p && !isspace(*p)) p++;
-		while (*p && *p == ':')   p++;
-
-		/* Read per-CPU counts */
-		int i;
-		for (i = 0; i < ncpus && i < 8; i++) {
-			while (*p && isspace(*p)) p++;
-			e->counts[i] = strtol(p, &p, 10);
-		}
-
-		/* Skip controller name tokens (up to the last field which is the IRQ name) */
-		/* Find last token on line */
-		char *last_token = NULL;
-		char *tok = strtok(p, "\n");
-		if (tok) {
-			/* Advance past interrupt controller name columns */
-			char *prev = NULL;
-			char tmp[256];
-			strncpy(tmp, tok, sizeof(tmp) - 1);
-			tok = strtok(tmp, ",");
-			while (tok) {
-				while (*tok == ' ') tok++;
-				prev = tok;
-				tok = strtok(NULL, ",");
-			}
-			if (prev)
-				last_token = prev;
-		}
-
-		if (last_token)
-			snprintf(e->name, NAME_LEN, "%s", last_token);
-		else
-			snprintf(e->name, NAME_LEN, "irq%d", irq_id);
-
-		irq_table_size++;
-	}
-
-	fclose(f);
-}
-
-static const char *irq_name(int id)
-{
-	int i;
-	for (i = 0; i < irq_table_size; i++)
-		if (irq_table[i].id == id)
-			return irq_table[i].name;
-	return "";
-}
+/* Linux IRQ names cannot be keyed by PLIC source number. Only hardware
+ * source IDs are shown until a controller-specific IRQ-domain map is supplied.
+ */
 
 /* ------------------------------------------------------------------ */
 /* /dev/mem PLIC mapping                                               */
@@ -183,14 +84,6 @@ static void plic_unmap(void)
 /* Display configuration                                               */
 /* ------------------------------------------------------------------ */
 
-struct inspector_config {
-	uint64_t plic_phys;
-	int      num_harts;
-	int      num_sources;
-	int      interval_ms;
-	char     board_name[32];
-};
-
 /* ------------------------------------------------------------------ */
 /* ncurses UI helpers                                                   */
 /* ------------------------------------------------------------------ */
@@ -232,7 +125,7 @@ static void handle_sigint(int sig)
 static void run_inspector(const struct inspector_config *cfg)
 {
 	int selected_src = 1;   /* currently highlighted IRQ source */
-	int scroll_top   = 0;   /* first visible source row */
+	int scroll_top   = 1;   /* first visible source row */
 
 	initscr();
 	cbreak();
@@ -255,7 +148,7 @@ static void run_inspector(const struct inspector_config *cfg)
 
 		/* Clamp selected source */
 		if (selected_src < 1) selected_src = 1;
-		if (selected_src >= cfg->num_sources) selected_src = cfg->num_sources - 1;
+		if (selected_src > cfg->num_sources) selected_src = cfg->num_sources;
 
 		/* Auto-scroll */
 		if (selected_src - scroll_top >= visible_rows)
@@ -267,7 +160,7 @@ static void run_inspector(const struct inspector_config *cfg)
 
 		/* ---- Title bar ---- */
 		attron(COLOR_PAIR(COLOR_TITLE) | A_BOLD);
-		mvprintw(0, 0, " PLIC Inspector  [%s]  base=0x%08lX  harts=%d",
+		mvprintw(0, 0, " PLIC Inspector  [%s]  base=0x%08lX  contexts=%d",
 			 cfg->board_name, (unsigned long)cfg->plic_phys,
 			 cfg->num_harts);
 		attroff(COLOR_PAIR(COLOR_TITLE) | A_BOLD);
@@ -280,13 +173,13 @@ static void run_inspector(const struct inspector_config *cfg)
 		int col_pend  = 37;
 		int col_en    = 44;   /* enable bits start here, 3 chars per hart */
 
-		mvprintw(2, col_irq,  "IRQ");
-		mvprintw(2, col_name, "%-23s", "Name");
+		mvprintw(2, col_irq,  "Src");
+		mvprintw(2, col_name, "%-23s", "Hardware source");
 		mvprintw(2, col_prio, "Prio");
 		mvprintw(2, col_pend, "Pend");
 		int h;
 		for (h = 0; h < cfg->num_harts && h < 8; h++)
-			mvprintw(2, col_en + h * 3, "H%d", h);
+			mvprintw(2, col_en + h * 3, "C%d", cfg->contexts[h]);
 		attroff(COLOR_PAIR(COLOR_HEADER));
 
 		draw_hline(3, 0, cols);
@@ -295,7 +188,7 @@ static void run_inspector(const struct inspector_config *cfg)
 		int row;
 		for (row = 0; row < visible_rows; row++) {
 			int src = scroll_top + row;
-			if (src < 1 || src >= cfg->num_sources)
+			if (src < 1 || src > cfg->num_sources)
 				break;
 
 			int screen_row = header_rows + row;
@@ -311,7 +204,7 @@ static void run_inspector(const struct inspector_config *cfg)
 			mvprintw(screen_row, col_irq, "%3d", src);
 
 			/* Name */
-			const char *name = irq_name(src);
+			const char *name = "(Linux IRQ unmapped)";
 			mvprintw(screen_row, col_name, "%-23.23s", name);
 
 			/* Priority */
@@ -333,7 +226,7 @@ static void run_inspector(const struct inspector_config *cfg)
 
 			/* Per-hart enable bits */
 			for (h = 0; h < cfg->num_harts && h < 8; h++) {
-				int ctx = plic_smode_ctx(h);
+				int ctx = cfg->contexts[h];
 				int en  = plic_enabled(plic_base, ctx, src);
 
 				if (en) {
@@ -356,15 +249,15 @@ static void run_inspector(const struct inspector_config *cfg)
 		draw_hline(thr_row, 0, cols);
 		mvprintw(thr_row + 1, 1, "Threshold:");
 		for (h = 0; h < cfg->num_harts && h < 8; h++) {
-			int ctx = plic_smode_ctx(h);
+			int ctx = cfg->contexts[h];
 			uint32_t thr = plic_threshold(plic_base, ctx);
-			mvprintw(thr_row + 1, 12 + h * 7, "H%d=%-3u", h, thr);
+			mvprintw(thr_row + 1, 12 + h * 7, "C%d=%-3u", ctx, thr);
 		}
 
 		/* ---- Key bindings bar ---- */
 		attron(A_DIM);
 		mvprintw(rows - 1, 0,
-			 " [q]uit  [r]eset-stats  [↑↓]select  [+/-]priority  [t]threshold  [?]help");
+			 " [q]uit  [↑↓]select  [+/-]priority  [t]threshold  [?]help");
 		attroff(A_DIM);
 
 		refresh();
@@ -415,12 +308,13 @@ static void run_inspector(const struct inspector_config *cfg)
 			char input[16] = {0};
 			attron(COLOR_PAIR(COLOR_EDIT) | A_BOLD);
 			mvprintw(rows - 1, 0,
-				 " Hart [0-%d]: ", cfg->num_harts - 1);
+				 " Column index [0-%d]: ", cfg->num_harts - 1);
 			attroff(COLOR_PAIR(COLOR_EDIT) | A_BOLD);
 			clrtoeol();
 			refresh();
+			nodelay(stdscr, FALSE);
 			getnstr(input, 4);
-			int hart = atoi(input);
+			int hart = parse_number(input, 0, cfg->num_harts - 1);
 
 			if (hart >= 0 && hart < cfg->num_harts) {
 				attron(COLOR_PAIR(COLOR_EDIT) | A_BOLD);
@@ -431,9 +325,9 @@ static void run_inspector(const struct inspector_config *cfg)
 				refresh();
 				memset(input, 0, sizeof(input));
 				getnstr(input, 4);
-				int thr = atoi(input);
+				int thr = parse_number(input, 0, 7);
 				if (thr >= 0 && thr <= 7) {
-					int ctx = plic_smode_ctx(hart);
+					int ctx = cfg->contexts[hart];
 					plic_set_threshold(
 						(volatile void *)plic_base,
 						ctx, (uint32_t)thr);
@@ -441,13 +335,9 @@ static void run_inspector(const struct inspector_config *cfg)
 			}
 			noecho();
 			curs_set(0);
+			nodelay(stdscr, TRUE);
 			break;
 		}
-
-		case 'r':
-			/* Trigger a stats refresh by re-parsing /proc/interrupts */
-			parse_proc_interrupts();
-			break;
 
 		case '?': {
 			clear();
@@ -458,8 +348,8 @@ static void run_inspector(const struct inspector_config *cfg)
 			mvprintw(7, 4, "PgUp/PgDn    Scroll by page");
 			mvprintw(8, 4, "+  /  =      Increase selected source priority");
 			mvprintw(9, 4, "-            Decrease selected source priority");
-			mvprintw(10, 4, "t            Edit hart threshold (interactive)");
-			mvprintw(11, 4, "r            Refresh IRQ names from /proc/interrupts");
+			mvprintw(10, 4, "t            Edit context threshold by column");
+
 			mvprintw(12, 4, "?            This help screen");
 			mvprintw(15, 4, "Priority 0 = source disabled. Max priority = 7.");
 			mvprintw(16, 4, "Threshold N = IRQs with priority <= N are masked.");
@@ -474,8 +364,8 @@ static void run_inspector(const struct inspector_config *cfg)
 			/* No input — sleep for interval */
 			{
 				struct timespec ts = {
-					.tv_sec  = 0,
-					.tv_nsec = cfg->interval_ms * 1000000L,
+					.tv_sec  = cfg->interval_ms / 1000,
+					.tv_nsec = (cfg->interval_ms % 1000) * 1000000L,
 				};
 				nanosleep(&ts, NULL);
 			}
@@ -493,135 +383,20 @@ static void run_inspector(const struct inspector_config *cfg)
 /* Entry point                                                          */
 /* ------------------------------------------------------------------ */
 
-static void usage(const char *argv0)
-{
-	fprintf(stderr,
-		"Usage: %s [options]\n"
-		"\n"
-		"Options:\n"
-		"  --board <name>     Preset: milkvmars, qemu, orangepirv2\n"
-		"  --base <hex>       PLIC physical base address\n"
-		"  --harts <n>        Number of Linux harts (default: 4)\n"
-		"  --max-irq <n>      Highest IRQ source to display (default: 64)\n"
-		"  --interval <ms>    Refresh interval in ms (default: 100)\n"
-		"  --list-boards      Show known board presets and exit\n"
-		"\n"
-		"Examples:\n"
-		"  sudo %s --board milkvmars\n"
-		"  sudo %s --base 0x0C000000 --harts 4 --max-irq 127\n",
-		argv0, argv0, argv0);
-}
-
 int main(int argc, char *argv[])
 {
-	struct inspector_config cfg = {
-		.plic_phys   = 0,
-		.num_harts   = 4,
-		.num_sources = 64,
-		.interval_ms = 100,
-	};
-	strncpy(cfg.board_name, "unknown", sizeof(cfg.board_name) - 1);
-
-	/* Parse arguments */
-	int i;
-	for (i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "--board") == 0 && i + 1 < argc) {
-			i++;
-			const struct plic_board *b = plic_boards;
-			while (b->name) {
-				if (strcmp(argv[i], b->name) == 0) {
-					cfg.plic_phys   = b->base;
-					cfg.num_harts   = b->num_harts;
-					cfg.num_sources = b->num_sources;
-					strncpy(cfg.board_name, b->name,
-						sizeof(cfg.board_name) - 1);
-					break;
-				}
-				b++;
-			}
-			if (!b->name) {
-				fprintf(stderr, "Unknown board: %s\n", argv[i]);
-				return 1;
-			}
-
-		} else if (strcmp(argv[i], "--base") == 0 && i + 1 < argc) {
-			cfg.plic_phys = strtoull(argv[++i], NULL, 16);
-			strncpy(cfg.board_name, "custom", sizeof(cfg.board_name) - 1);
-
-		} else if (strcmp(argv[i], "--harts") == 0 && i + 1 < argc) {
-			cfg.num_harts = atoi(argv[++i]);
-
-		} else if (strcmp(argv[i], "--max-irq") == 0 && i + 1 < argc) {
-			cfg.num_sources = atoi(argv[++i]) + 1;
-
-		} else if (strcmp(argv[i], "--interval") == 0 && i + 1 < argc) {
-			cfg.interval_ms = atoi(argv[++i]);
-
-		} else if (strcmp(argv[i], "--list-boards") == 0) {
-			printf("Known board presets:\n");
-			const struct plic_board *b = plic_boards;
-			while (b->name) {
-				printf("  %-14s  base=0x%08lX  harts=%d  sources=%d\n",
-				       b->name, (unsigned long)b->base,
-				       b->num_harts, b->num_sources);
-				b++;
-			}
-			return 0;
-
-		} else {
-			fprintf(stderr, "Unknown option: %s\n", argv[i]);
-			usage(argv[0]);
-			return 1;
-		}
-	}
-
-	if (cfg.plic_phys == 0) {
-		/* Auto-detect from /proc/iomem */
-		FILE *f = fopen("/proc/iomem", "r");
-		char  line[256];
-		if (f) {
-			while (fgets(line, sizeof(line), f)) {
-				if (strstr(line, "plic") || strstr(line, "PLIC")) {
-					uint64_t start, end;
-					if (sscanf(line, " %lx-%lx", &start, &end) == 2) {
-						cfg.plic_phys = start;
-						fprintf(stderr,
-							"Auto-detected PLIC at 0x%lX\n",
-							(unsigned long)cfg.plic_phys);
-						break;
-					}
-				}
-			}
-			fclose(f);
-		}
-	}
-
-	if (cfg.plic_phys == 0) {
-		fprintf(stderr,
-			"Error: PLIC base address not specified and auto-detection failed.\n"
-			"Use --board <name> or --base <hex>.\n");
-		usage(argv[0]);
-		return 1;
-	}
-
-	if (cfg.num_sources > PLIC_MAX_SOURCES)
-		cfg.num_sources = PLIC_MAX_SOURCES;
-	if (cfg.num_harts   > PLIC_MAX_CONTEXTS / 2)
-		cfg.num_harts   = PLIC_MAX_CONTEXTS / 2;
-
-	/* Map PLIC */
+	struct inspector_config cfg;
+	int ret = parse_config(argc, argv, &cfg);
+	if (ret != 0)
+		return ret < 0 ? 1 : 0;
+	print_config(&cfg);
+	if (cfg.show_config)
+		return 0;
 	if (plic_map(cfg.plic_phys) < 0)
 		return 1;
-
-	/* Load IRQ names */
-	parse_proc_interrupts();
-
-	/* Set up SIGINT handler for clean ncurses exit */
-	signal(SIGINT,  handle_sigint);
+	signal(SIGINT, handle_sigint);
 	signal(SIGTERM, handle_sigint);
-
 	run_inspector(&cfg);
-
 	plic_unmap();
 	return 0;
 }

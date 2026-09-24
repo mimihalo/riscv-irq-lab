@@ -50,13 +50,13 @@ Offset              Register
 0x000000 + 4*n      source[n] priority        (0 = disabled, 1–7 = priority level)
 0x001000            pending bits [0..31]
 0x001004            pending bits [32..63]
-0x002000 + 0x80*H   interrupt enable  (hart H, M-mode)
-0x002080 + 0x80*H   interrupt enable  (hart H, S-mode)
-0x200000 + 0x1000*H priority threshold (hart H, M-mode)  ← key for preemption
-0x200004 + 0x1000*H claim / complete   (hart H, M-mode)  ← read=claim, write=complete
-0x201000 + 0x1000*H priority threshold (hart H, S-mode)
-0x201004 + 0x1000*H claim / complete   (hart H, S-mode)
+0x002000 + 0x80*C   interrupt enable for context C
+0x200000 + 0x1000*C priority threshold for context C
+0x200004 + 0x1000*C claim / complete for context C
 ```
+
+`C` is a hardware context ID from DT ordering, not a Linux CPU number.
+Milk-V Mars S-mode contexts are 2,4,6,8.
 
 The **Claim/Complete** cycle:
 1. **Claim**: read the claim register → returns highest-priority pending IRQ ID (0 if none).
@@ -84,16 +84,10 @@ See [docs/latency-analysis.md](docs/latency-analysis.md) for full measurement re
 ### QEMU (available now)
 
 ```bash
-# Cross-compile module
-make -C src/latency-profiler KDIR=/root/linux ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu-
-
-# Build and run smoke test
-cd scripts/qemu-test
-CROSS_COMPILE=riscv64-linux-gnu- ./build-initramfs.sh
-qemu-system-riscv64 -M virt -cpu rv64 -m 512M -nographic \
-    -kernel /root/linux/arch/riscv/boot/Image \
-    -initrd initramfs.cpio.gz \
-    -append 'console=ttyS0 earlycon=sbi rdinit=/init quiet'
+# Host checks: fake MMIO/UI, affinity fixtures and bounded statistics
+make check
+# Kernel build + guest regressions (requires an already-built matching kernel)
+python3 tests/run_qemu.py --kernel-dir /path/to/built/riscv-linux --log /tmp/irq-qemu.log
 ```
 
 ### Orange Pi RV2 (SpacemiT K1)
@@ -170,3 +164,16 @@ instead. The source handles both via the single backcompat form.
 ## License
 
 GPL-2.0 (kernel modules) / MIT (userspace tools)
+
+## Corrections and regression coverage
+
+Inspector columns now use explicit PLIC context IDs, including the JH7110
+M-only hart0 layout; Linux IRQ names are no longer guessed from source numbers.
+Optimizer affinity uses Linux IRQ/CPU IDs, while optional priority changes require
+separate PLIC source IDs. Custom inspector bases require `--contexts`;
+`--show-config` prints the mapping without opening `/dev/mem`.
+
+The profiler now enforces `num_samples` and snapshots aggregates/raw samples
+together. All output is ns; `cpu_freq_hz` remains as an unused compatibility file.
+Historical board measurements above have not been rerun with these corrections.
+See [host and guest checks](tests/README.md) and component READMEs for commands.
