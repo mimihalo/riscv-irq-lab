@@ -4,7 +4,7 @@ LDFLAGS := -lncurses
 
 TARGET  := plic-inspector
 SRCS    := plic_inspector.c
-HEADERS := plic.h
+HEADERS := plic.h config.h
 
 # Cross-compiler and sysroot for Orange Pi RV2 (riscv64, Ubuntu multiarch)
 # Requires: sudo dpkg --add-architecture riscv64 && sudo apt-get install libncurses-dev:riscv64

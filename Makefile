@@ -19,7 +19,7 @@ CC_NATIVE ?= gcc
 # which produces errors like "missing argument to -march=" and "-mrecord-mcount".
 _KDIR_IS_RISCV := $(shell grep -qs '^CONFIG_RISCV=y' $(KDIR)/.config 2>/dev/null && echo y)
 
-.PHONY: all modules userspace orangepi mars clean test list-irqs sync-config
+.PHONY: all modules userspace orangepi mars clean test check list-irqs sync-config
 
 all: modules userspace
 
@@ -43,6 +43,10 @@ endif
 userspace:
 	$(MAKE) -C src/plic-inspector    CC=$(CC_NATIVE)
 	$(MAKE) -C src/klipper-optimizer CC=$(CC_NATIVE)
+
+# Host-only regressions; never access real /dev/mem or IRQ settings.
+check: userspace
+	CC_NATIVE=$(CC_NATIVE) python3 tests/run_tests.py
 
 # ── Orange Pi RV2 (SpacemiT K1, kernel 6.6.63-ky) ─────────────────────
 # Builds all components that can run on the board:

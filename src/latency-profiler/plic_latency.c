@@ -38,9 +38,7 @@
 #include <linux/uaccess.h>
 
 #define MODULE_NAME     "plic_latency"
-#define HIST_BUCKETS    128
-#define HIST_BUCKET_NS  100     /* 100 ns per bucket → covers 0–12.8 µs */
-#define MAX_SAMPLES     100000
+#include "latency_stats.h"
 
 MODULE_LICENSE("GPL v2");
 MODULE_AUTHOR("riscv-irq-lab");
@@ -75,7 +73,7 @@ module_param(trigger_gpio, int, 0444);
 MODULE_PARM_DESC(trigger_gpio, "GPIO output for loopback trigger (-1 = disabled)");
 
 static int trigger_hz = 1000;
-module_param(trigger_hz, int, 0644);
+module_param(trigger_hz, int, 0444);
 MODULE_PARM_DESC(trigger_hz, "Auto-trigger rate in Hz (default 1000)");
 
 /*
@@ -96,29 +94,12 @@ MODULE_PARM_DESC(input_gpio, "GPIO input pin for loopback IRQ (-1 = use irq_num 
 
 static DEFINE_SPINLOCK(stats_lock);
 
-struct latency_stats {
-	u64 min_cycles;
-	u64 max_cycles;
-	u64 sum_cycles;
-	u64 sum_sq_cycles;   /* for stddev: Σ(delta²), valid while delta < ~9.6M ns */
-	u64 count;
-	u64 warmup_remaining;
-
-	/* Raw sample ring buffer for percentile computation */
-	u64 *samples;        /* allocated at module load, never freed until exit */
-	u64 sample_idx;
-	bool samples_full;
-
-	/* Histogram: bucket i = [i*HIST_BUCKET_NS, (i+1)*HIST_BUCKET_NS) ns */
-	u64 histogram[HIST_BUCKETS];
-};
-
 static struct latency_stats stats;
 
 /* t0: ktime_get_raw_fast_ns() timestamp recorded just before GPIO assertion */
 static atomic64_t t0_cycles = ATOMIC64_INIT(0);
 
-/* CPU frequency in Hz for cycle→ns conversion */
+/* Legacy debugfs compatibility field; timestamps already use nanoseconds. */
 static u64 cpu_freq_hz = 1000000000ULL;  /* default: 1 GHz */
 
 static struct dentry *debugfs_dir;
@@ -139,8 +120,7 @@ static ktime_t trigger_period;
 /* clock across all kernel contexts (hardirq/softirq/process), no       */
 /* privilege gating, and safe to call without locking.                  */
 /*                                                                      */
-/* Display: cpu_freq_hz converts ns→cycles for the stats output.        */
-/* Set cpu_freq_hz = 1000000000 to display in nanoseconds directly.     */
+/* cpu_freq_hz remains for compatibility and does not rescale ns.      */
 /* ------------------------------------------------------------------ */
 
 static inline u64 read_cycle(void)
@@ -154,57 +134,16 @@ static inline u64 read_cycle(void)
 
 static irqreturn_t latency_irq_handler(int irq, void *dev_id)
 {
-	u64 t1 = read_cycle();   /* Capture as early as possible */
-	u64 t0 = atomic64_xchg(&t0_cycles, 0);  /* Claim t0, clear for next round */
-	u64 delta;
+	u64 t1 = read_cycle();
+	u64 t0;
 	unsigned long flags;
 
-	if (t0 == 0)
-		return IRQ_HANDLED;  /* No pending t0 — spurious or out-of-order */
-
-	/*
-	 * Reject implausibly large deltas (units: nanoseconds from ktime).
-	 * Upper bound is also constrained by sum_sq_cycles overflow:
-	 *   sum_sq ≤ MAX_SAMPLES × delta² must fit in u64 (2^63)
-	 *   → delta_max = sqrt(2^63 / MAX_SAMPLES) ≈ 9.6M ns at n=100K
-	 * Cap at 5M ns (5 ms) to stay well clear of overflow.
-	 */
-	delta = t1 - t0;
-	if (delta > 5000000ULL)
-		return IRQ_HANDLED;
-
 	spin_lock_irqsave(&stats_lock, flags);
-
-	if (stats.warmup_remaining > 0) {
-		stats.warmup_remaining--;
-		goto unlock;
-	}
-
-	if (stats.min_cycles == 0 || delta < stats.min_cycles)
-		stats.min_cycles = delta;
-	if (delta > stats.max_cycles)
-		stats.max_cycles = delta;
-
-	stats.sum_cycles    += delta;
-	stats.sum_sq_cycles += delta * delta;
-	stats.count++;
-
-	/* Store raw sample for percentile computation */
-	stats.samples[stats.sample_idx % MAX_SAMPLES] = delta;
-	stats.sample_idx++;
-	if (stats.sample_idx >= MAX_SAMPLES)
-		stats.samples_full = true;
-
-	/* Histogram bucket (delta is already in nanoseconds) */
-	{
-		u32 bucket = (u32)div_u64(delta, HIST_BUCKET_NS);
-
-		if (bucket >= HIST_BUCKETS)
-			bucket = HIST_BUCKETS - 1;
-		stats.histogram[bucket]++;
-	}
-
-unlock:
+	/* Consume t0 under the same lock as reset, so reset cannot admit an
+	 * already-claimed timestamp from the previous collection. */
+	t0 = atomic64_xchg(&t0_cycles, 0);
+	if (t0)
+		latency_record(&stats, t1 - t0, num_samples);
 	spin_unlock_irqrestore(&stats_lock, flags);
 	return IRQ_HANDLED;
 }
@@ -262,16 +201,21 @@ static int stats_show(struct seq_file *m, void *v)
 	unsigned long flags;
 	u64 min, max, sum, sum_sq, count, mean, stddev;
 	u64 p50, p95, p99;
-	u64 *tmp = NULL;
+	u64 *tmp;
 	u64 n;
 
+	/* Allocate before locking; aggregates and raw samples share one snapshot. */
+	tmp = kvmalloc_array(num_samples, sizeof(u64), GFP_KERNEL);
+	if (!tmp)
+		return -ENOMEM;
 	spin_lock_irqsave(&stats_lock, flags);
 	min    = stats.min_cycles;
 	max    = stats.max_cycles;
 	sum    = stats.sum_cycles;
 	sum_sq = stats.sum_sq_cycles;
 	count  = stats.count;
-	n      = stats.samples_full ? MAX_SAMPLES : stats.sample_idx;
+	n      = stats.count;
+	memcpy(tmp, stats.samples, n * sizeof(u64));
 	spin_unlock_irqrestore(&stats_lock, flags);
 
 	mean = count ? div64_u64(sum, count) : 0;
@@ -288,34 +232,25 @@ static int stats_show(struct seq_file *m, void *v)
 	/* Compute percentiles from a sorted copy of the raw sample buffer */
 	p50 = p95 = p99 = 0;
 	if (n > 0) {
-		tmp = kvmalloc_array(n, sizeof(u64), GFP_KERNEL);
-		if (tmp) {
-			spin_lock_irqsave(&stats_lock, flags);
-			memcpy(tmp, stats.samples, n * sizeof(u64));
-			spin_unlock_irqrestore(&stats_lock, flags);
-
-			sort(tmp, n, sizeof(u64), u64_cmp, NULL);
-			p50 = percentile(tmp, n, 50);
-			p95 = percentile(tmp, n, 95);
-			p99 = percentile(tmp, n, 99);
-			kvfree(tmp);
-		}
+		sort(tmp, n, sizeof(u64), u64_cmp, NULL);
+		p50 = percentile(tmp, n, 50);
+		p95 = percentile(tmp, n, 95);
+		p99 = percentile(tmp, n, 99);
 	}
-
-#define CY2NS(cy) (cpu_freq_hz ? div64_u64((cy) * 1000000000ULL, cpu_freq_hz) : 0)
+	kvfree(tmp);
 
 	seq_printf(m, "PLIC Latency Statistics (IRQ %d)\n", irq_num);
 	seq_printf(m, "  samples  : %llu\n", count);
-	seq_printf(m, "  min      : %6llu cy  (%5llu ns)\n", min, CY2NS(min));
-	seq_printf(m, "  max      : %6llu cy  (%5llu ns)\n", max, CY2NS(max));
-	seq_printf(m, "  mean     : %6llu cy  (%5llu ns)\n", mean, CY2NS(mean));
-	seq_printf(m, "  stddev   : %6llu cy  (%5llu ns)\n", stddev, CY2NS(stddev));
-	seq_printf(m, "  p50      : %6llu cy  (%5llu ns)\n", p50, CY2NS(p50));
-	seq_printf(m, "  p95      : %6llu cy  (%5llu ns)\n", p95, CY2NS(p95));
-	seq_printf(m, "  p99      : %6llu cy  (%5llu ns)\n", p99, CY2NS(p99));
-	seq_printf(m, "  cpu_freq : %llu Hz\n", cpu_freq_hz);
+	seq_printf(m, "  limit    : %d\n", num_samples);
+	seq_printf(m, "  min      : %llu ns\n", min);
+	seq_printf(m, "  max      : %llu ns\n", max);
+	seq_printf(m, "  mean     : %llu ns\n", mean);
+	seq_printf(m, "  stddev   : %llu ns\n", stddev);
+	seq_printf(m, "  p50      : %llu ns\n", p50);
+	seq_printf(m, "  p95      : %llu ns\n", p95);
+	seq_printf(m, "  p99      : %llu ns\n", p99);
+	seq_puts(m, "  timebase : ktime_get_raw_fast_ns (cpu_freq_hz is legacy, unused)\n");
 
-#undef CY2NS
 	return 0;
 }
 
@@ -382,11 +317,8 @@ static ssize_t reset_write(struct file *file, const char __user *buf,
 	memset(&stats, 0, sizeof(stats));
 	stats.samples          = samples_ptr;      /* restore the pointer */
 	stats.warmup_remaining = warmup_samples;
-	if (samples_ptr)
-		memset(samples_ptr, 0, MAX_SAMPLES * sizeof(u64));
-	spin_unlock_irqrestore(&stats_lock, flags);
-
 	atomic64_set(&t0_cycles, 0);
+	spin_unlock_irqrestore(&stats_lock, flags);
 	pr_info(MODULE_NAME ": stats reset\n");
 	return count;
 }
@@ -425,6 +357,10 @@ static int __init plic_latency_init(void)
 {
 	int ret;
 
+	if (num_samples < 1 || num_samples > MAX_SAMPLES || warmup_samples < 0 ||
+	    trigger_hz < 1 || trigger_hz > NSEC_PER_SEC)
+		return -EINVAL;
+
 	if (irq_num < 0 && input_gpio < 0) {
 		pr_err(MODULE_NAME ": irq_num or input_gpio is required\n");
 		return -EINVAL;
@@ -436,7 +372,7 @@ static int __init plic_latency_init(void)
 	 */
 
 	/* Allocate sample storage */
-	stats.samples = kvmalloc_array(MAX_SAMPLES, sizeof(u64),
+	stats.samples = kvmalloc_array(num_samples, sizeof(u64),
 				       GFP_KERNEL | __GFP_ZERO);
 	if (!stats.samples)
 		return -ENOMEM;
@@ -536,7 +472,7 @@ static int __init plic_latency_init(void)
 	debugfs_create_u64("cpu_freq_hz",  0644, debugfs_dir, &cpu_freq_hz);
 
 	pr_info(MODULE_NAME ": loaded, profiling IRQ %d (warmup=%d, max_samples=%d)\n",
-		irq_num, warmup_samples, MAX_SAMPLES);
+		irq_num, warmup_samples, num_samples);
 	return 0;
 }
 

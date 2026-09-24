@@ -1,79 +1,37 @@
-# plic_latency — Interrupt Latency Profiler
+# plic_latency
 
-Linux kernel module that measures precise interrupt dispatch latency using `rdcycle`.
+Linux module measuring elapsed **nanoseconds** from a recorded trigger timestamp
+to a point inside its IRQ handler with `ktime_get_raw_fast_ns()`. GPIO loopback
+includes the GPIO write/path and Linux handler dispatch, not only PLIC arbitration.
 
-## Build
-
-```bash
-make KDIR=/lib/modules/$(uname -r)/build
-```
-
-## Trigger Modes
-
-### Mode 1: GPIO loopback (recommended for real measurement)
-
-Connect a short wire between two GPIO pins on the same board. The module pulses the
-output pin and records `t0 = rdcycle` immediately after the write. When the pulse
-reaches the input pin through the PLIC, the handler captures `t1`.
-
-```bash
-# IRQ 65 = GPIO[0], GPIO 66 = trigger output on Milk-V Mars
-sudo insmod plic_latency.ko irq=65 trigger_gpio=66 trigger_hz=1000
-```
-
-### Mode 2: Manual trigger (QEMU / no loopback hardware)
-
-Write any value to the `trigger` debugfs entry to set `t0` manually.
-
-```bash
-sudo insmod plic_latency.ko irq=65
-echo 1 | sudo tee /sys/kernel/debug/plic_latency/trigger
-```
-
-## Usage
-
-```bash
-# Load
-sudo insmod plic_latency.ko irq=<irq_number> [trigger_gpio=<gpio>] [samples=10000]
-
-# Find IRQ number
-cat /proc/interrupts | grep gpio
-
-# Read results
-sudo cat /sys/kernel/debug/plic_latency/stats
-sudo cat /sys/kernel/debug/plic_latency/histogram
-
-# Adjust CPU frequency for accurate ns conversion (default: 1 GHz)
-echo 1500000000 | sudo tee /sys/kernel/debug/plic_latency/cpu_freq_hz
-
-# Reset counters
+```sh
+make KDIR=/path/to/built/riscv-linux ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu-
+# Choose valid GPIOs and wire output to input on the board first:
+sudo insmod plic_latency.ko input_gpio=45 trigger_gpio=44 \
+  trigger_hz=1000 num_samples=10000 warmup_samples=100
+cat /sys/kernel/debug/plic_latency/stats
+cat /sys/kernel/debug/plic_latency/histogram
 echo 1 | sudo tee /sys/kernel/debug/plic_latency/reset
-
-# Unload
 sudo rmmod plic_latency
 ```
 
-## Module Parameters
+Parameters are `irq_num` (Linux IRQ; direct shared-IRQ mode), `input_gpio`,
+`trigger_gpio`, `trigger_hz`, `num_samples` and `warmup_samples`.
+`irq_num=0` activates smoke mode: no IRQ is registered, so manually writing
+`trigger` cannot produce a sample. With a real IRQ, the next handler invocation
+consumes a manual trigger timestamp; elapsed user delays are part of that sample.
 
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `irq` | required | IRQ number to profile |
-| `samples` | 10000 | Number of samples to accumulate |
-| `warmup` | 100 | Discarded warm-up samples |
-| `trigger_gpio` | -1 (disabled) | GPIO output pin for loopback auto-trigger |
-| `trigger_hz` | 1000 | Auto-trigger rate when GPIO mode is active |
+`num_samples` must be 1–100000; warmup must be nonnegative. Samples exceeding 5 ms
+are rejected. After warmup, exactly the first `num_samples` accepted samples form
+all aggregates, percentiles and histogram counts. Later interrupts do not alter
+that population. Reset clears statistics, restores warmup and begins a new batch;
+the GPIO timer continues running so reset does not need to restart it.
 
-## Output Format
+`stats` takes aggregates and raw values in one locked snapshot. Output values are
+already ns. The old writable `cpu_freq_hz` debugfs file remains for script
+compatibility but has no effect; there is no cycle-mode conversion. `trigger_hz`
+is set at load time because the timer period is initialized then.
 
-```
-PLIC Latency Statistics (IRQ 65)
-  samples  :  10000
-  min      :    312 cy  (  312 ns)
-  max      :   4821 cy  ( 4821 ns)
-  mean     :    487 cy  (  487 ns)
-  stddev   :     43 cy  (   43 ns)
-  p50      :    471 cy  (  471 ns)
-  p95      :    612 cy  (  612 ns)
-  p99      :    891 cy  (  891 ns)
-  cpu_freq : 1000000000 Hz
-```
+The histogram's last bucket includes all accepted values >=12700 ns. Percentile
+reads may return ENOMEM if their bounded scratch allocation fails; they do not
+silently substitute zero percentiles.

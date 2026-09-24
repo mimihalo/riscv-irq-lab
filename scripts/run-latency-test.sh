@@ -248,7 +248,7 @@ echo "Loading: insmod $(basename "$KO") $INSMOD_ARGS"
 insmod "$KO" $INSMOD_ARGS
 
 # The module uses ktime_get_raw_fast_ns() for timing (unit = nanoseconds).
-# cpu_freq_hz must be 1_000_000_000 so CY2NS() is a no-op identity.
+# cpu_freq_hz is retained only for compatibility; current output is always ns.
 # The auto-detected CPU_FREQ_HZ is shown for reference only.
 echo "Setting cpu_freq_hz = 1000000000 (ktime/ns mode; CPU ≈ $(( CPU_FREQ_HZ / 1000000 )) MHz)"
 echo "1000000000" > "$DEBUGFS_DIR/cpu_freq_hz"

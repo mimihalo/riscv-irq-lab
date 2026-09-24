@@ -60,16 +60,10 @@ or a quirk in the X60 pipeline's counter visibility in hardirq.
 reads from the kernel's monotonic raw clock (driven by the same RISC-V `time` CSR in
 both contexts), and returns consistent nanosecond values.
 
-**Display**: `cpu_freq_hz` is set to `1_000_000_000` so the stats' "cy" column is an
-identity conversion (1 cy = 1 ns). The columns are labeled "cy" for historical reasons
-but contain nanoseconds.
-
-> **Portability note**: On boards where `rdcycle` works correctly in both contexts
-> (e.g., SiFive U74 / JH7110, QEMU), `read_cycle()` can be reverted to the `rdcycle`
-> asm and `cpu_freq_hz` set to the actual CPU frequency. The module parameter `cpu_freq_hz`
-> is writable for this purpose.
-
----
+**Display**: current output is nanoseconds directly. `cpu_freq_hz` is a legacy
+compatibility file and does not rescale values. Historical output below used
+1 GHz to avoid the former erroneous second conversion. Re-run measurements
+with the bounded sampling implementation before making new comparisons.
 
 ## Measured Results — SpacemiT K1 (Orange Pi RV2)
 
@@ -236,7 +230,7 @@ cat /sys/kernel/debug/plic_latency/histogram
     histogram                 — latency distribution in 100 ns buckets (0–12.8 µs + overflow)
     reset                     — w: clear accumulated stats
     trigger                   — w: manual t0 injection (testing without GPIO)
-    cpu_freq_hz               — rw: 1_000_000_000 for ns mode; set to CPU Hz for cycle mode
+    cpu_freq_hz               — rw: legacy compatibility value; unused by current ns output
     diag_last_hrtimer_rdcycle — last timestamp stored as t0 by hrtimer
     diag_t0_zero_count        — handler calls where t0 was already 0 (spurious)
     diag_handler_total        — total handler invocations

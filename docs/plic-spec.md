@@ -6,7 +6,7 @@ Reference: [RISC-V Platform-Level Interrupt Controller Specification v1.0.0](htt
 
 ## Overview
 
-The PLIC arbitrates multiple interrupt sources and routes them to one or more **harts** (hardware threads). Each hart has two privilege-mode contexts: **M-mode** and **S-mode** (Linux runs in S-mode).
+The PLIC arbitrates multiple interrupt sources and routes them to one or more **harts** (hardware threads). Implemented privilege contexts and their ordering are platform-specific; not every hart has an S-mode context. Linux runs in S-mode.
 
 ```
   IRQ sources (GPIO, UART, SPI, ...)
@@ -88,10 +88,12 @@ Steps 1→6 are **hardware latency**. Steps 6→8 are **software latency** (trap
 
 ```asm
 # a0 = PLIC base address
-# a1 = context offset = 0x201004 + 0x1000 * hart_id
+# a1 = verified context ID from DT interrupts-extended ordering
 
 # Claim
-li   t0, 0x201004
+slli t0, a1, 12
+li   t1, 0x200004
+add  t0, t0, t1
 add  t0, a0, t0
 lw   a0, 0(t0)          # a0 now holds IRQ source ID
 
@@ -138,4 +140,4 @@ Linux does **not** use PLIC threshold for nested interrupts by default — it ma
 1. **Stale claim**: if a handler reads claim but never completes, the interrupt source is permanently masked for that context until complete is written.
 2. **Simultaneous same-priority**: PLIC breaks ties by lowest source ID — not documented to be deterministic across implementations.
 3. **Edge vs. Level**: PLIC is level-triggered by spec. Edge detection is the device's responsibility. Some SoC wrappers add edge-to-level conversion.
-4. **context indexing**: `context = hart_id * 2 + mode` where mode=0 is M-mode, mode=1 is S-mode. Always verify with your SoC's TRM.
+4. **context indexing**: Context IDs follow the platform DT `interrupts-extended` order. Do not derive them from Linux CPU IDs or assume `hart_id * 2 + mode`; JH7110 has a hart0 M-only entry.
